@@ -13,7 +13,7 @@ pub fn indexer_invocation(
     db_path: &Path,
     watch: Option<u64>,
     path_prefixes: &[PathBuf],
-) -> PythonInvocation {
+) -> Result<PythonInvocation> {
     let mut args = vec![
         "-m".to_string(),
         INDEXER_MODULE.to_string(),
@@ -36,15 +36,26 @@ pub fn indexer_health_with_env(envs: &[(String, String)]) -> Result<String> {
     python_run_with_env(&["-m", INDEXER_MODULE, "--health"], envs)
 }
 
-pub fn vector_count_with_env(
+/// Vector coverage for one scope, as reported by `ai.indexer --coverage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct VectorCoverage {
+    /// Vector rows in scope.
+    pub vectors: usize,
+    /// Files with text whose current content has no vector yet.
+    pub pending: usize,
+    /// Files the indexer never embeds: ignored, sensitive, empty or binary.
+    pub not_embeddable: usize,
+}
+
+pub fn vector_coverage_with_env(
     db_path: &Path,
     path_prefix: Option<&Path>,
     envs: &[(String, String)],
-) -> Result<usize> {
+) -> Result<VectorCoverage> {
     let mut args = vec![
         "-m".to_string(),
         INDEXER_MODULE.to_string(),
-        "--stats".to_string(),
+        "--coverage".to_string(),
         "--db".to_string(),
         db_path.to_string_lossy().to_string(),
     ];
@@ -54,7 +65,7 @@ pub fn vector_count_with_env(
     }
     let refs: Vec<_> = args.iter().map(String::as_str).collect();
     let output = python_run_with_env(&refs, envs)?;
-    Ok(output.parse()?)
+    Ok(serde_json::from_str(output.trim())?)
 }
 
 pub fn spawn_indexer_with_env(
@@ -63,7 +74,7 @@ pub fn spawn_indexer_with_env(
     path_prefixes: &[PathBuf],
     envs: &[(String, String)],
 ) -> Result<Child> {
-    let invocation = indexer_invocation(db_path, watch, path_prefixes);
+    let invocation = indexer_invocation(db_path, watch, path_prefixes)?;
     debug!("python_spawn: {}", invocation.display());
     let mut cmd = invocation.command();
     for (key, value) in envs {
@@ -74,7 +85,7 @@ pub fn spawn_indexer_with_env(
 }
 
 pub fn python_run_with_env(args: &[&str], envs: &[(String, String)]) -> Result<String> {
-    let invocation = python_invocation(args);
+    let invocation = python_invocation(args)?;
     debug!("python_run: {}", invocation.display());
     let mut cmd = invocation.command();
     for (key, value) in envs {
@@ -138,7 +149,8 @@ mod tests {
             Path::new("/tmp/entities.db"),
             Some(30),
             &[PathBuf::from("/repo/a"), PathBuf::from("/repo/b")],
-        );
+        )
+        .expect("tests run from inside the Organon repository");
         assert_eq!(invocation.program, "uv");
         assert!(invocation.args.ends_with(&[
             "python".to_string(),
