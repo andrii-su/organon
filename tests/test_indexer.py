@@ -809,11 +809,14 @@ def test_run_once_rereads_file_when_content_hash_changes(tmp_db):
     assert reads == 1
 
 
-def test_run_once_without_cache_rereads_every_time(tmp_db):
+def test_run_once_without_cache_still_skips_via_ai_no_text_mark(tmp_db):
+    # One-shot runs have no in-memory cache; the persistent ai_no_text mark
+    # keeps files without text from being re-read on every run.
     _, first_reads = _run_with_cache(tmp_db, None)
     _, second_reads = _run_with_cache(tmp_db, None)
 
-    assert first_reads == second_reads == 2
+    assert first_reads == 2
+    assert second_reads == 0
 
 
 def test_run_once_drops_cache_entries_for_old_content(tmp_db):
