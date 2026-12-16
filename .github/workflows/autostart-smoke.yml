@@ -26,9 +26,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
+        # rustup ships with GitHub-hosted runners; installing through it
+        # avoids a third-party action that downloads rustup at run time.
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Cache cargo
         uses: actions/cache@v6

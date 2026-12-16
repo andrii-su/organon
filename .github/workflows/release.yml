@@ -46,10 +46,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
+          rustup default stable
 
       - name: Cache Rust target
         uses: actions/cache@v6
@@ -120,12 +121,14 @@ jobs:
         run: python3 tools/verify_release.py archives dist "$GITHUB_REF_NAME"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-          generate_release_notes: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --generate-notes \
+            dist/*.tar.gz dist/*.tar.gz.sha256
 
   verify:
     name: verify published release
