@@ -176,7 +176,9 @@ def test_budget_stops_at_50_and_reports_pending(env):
         # graph learns the new hash, vectors still hold the old one
         _graph_upsert(env["graph"], p, file_hash(p))
 
-    result = _search(env, "refund")
+    # Only the file budget is under test: lift the time budget, or a slow
+    # runner hits the 1.5 s deadline before the 50th file.
+    result = _search(env, "refund", max_seconds=60.0)
 
     assert result["refresh"]["refreshed"] == 50
     assert result["refresh"]["pending"] == 10
