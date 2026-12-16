@@ -49,7 +49,10 @@ if [[ -z "$tag" ]]; then
   git add Cargo.toml Cargo.lock pyproject.toml uv.lock
   git commit --allow-empty -m "chore(release): $tag"
   git tag -a "$tag" -m "Release $tag"
-  git push origin "refs/tags/$tag"
+  # The checkout does not persist credentials (persist-credentials: false),
+  # so authenticate this one push through gh, which reads GH_TOKEN.
+  git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+    push origin "refs/tags/$tag"
 fi
 
 # Tag pushes made with GITHUB_TOKEN do not trigger push workflows. Explicit
