@@ -29,3 +29,8 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Query-time refresh (`ai/freshness.py`) has a file budget and a time budget.
   Tests that check one budget must lift the other, or they fail on slow runners.
+- Every merge to `main` is released automatically: the `release-merge` job in
+  `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
+  security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
+  Checkouts use `persist-credentials: false`, so any `git push` in a job must
+  authenticate on its own (see the tag push in `release_merge.sh`).
