@@ -184,3 +184,15 @@ def test_search_by_path_dedupes_and_excludes_seed(tmp_path):
     assert "/seed.py" not in paths
     assert paths.count("/a.py") == 1
     assert next(r for r in rows if r["path"] == "/a.py")["content_hash"] == "new"
+
+
+def test_index_file_never_stores_sensitive_files(monkeypatch):
+    table = FakeTable()
+    monkeypatch.setattr(store, "_get_table", lambda _db_path: table)
+    monkeypatch.setattr(
+        store, "embed_text", lambda _text: pytest.fail("sensitive file must not be embedded")
+    )
+
+    store.index_file("/repo/prod.env", "API_KEY=zzz", "h", db_path="unused")
+
+    assert table.added == []
