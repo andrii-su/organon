@@ -6,7 +6,9 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Rust workspace (`crates/`): `cargo fmt --all -- --check`, `cargo clippy`, `cargo test`.
 - Python indexer (`ai/`, tests in `tests/`): `uv run --locked --group dev pytest`.
-  Use Python 3.11 (as CI does). Newer Pythons may lack wheels, e.g. onnxruntime.
+  Use Python 3.11 locally (as CI does); the Docker image runs 3.14. Python 3.15
+  is blocked until onnxruntime ships cp315 wheels (dependabot ignores it).
+  Check new Pythons with `uv sync --locked --no-dev --python 3.X --no-build`.
 - Branch names and PR titles are checked by `.github/workflows/repo-policy.yml`:
   `<type>/<slug>` branches and Conventional Commit titles (`type(scope): subject`).
 
