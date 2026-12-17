@@ -27,7 +27,7 @@ RUN cargo build --release --locked --bin organon \
     && strip target/release/organon
 
 # ── Stage 2: runtime with the Python AI layer ───────────────────────────────────
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 
 # onnxruntime (via fastembed) needs libgomp at runtime.
 RUN apt-get update \
