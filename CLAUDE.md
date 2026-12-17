@@ -24,6 +24,14 @@ Notes for agents working on this repo. Keep them short and current.
   - PR title check: bash regex in `repo-policy.yml`.
   - Releases: `gh release create` in `release.yml`.
 - Pin third-party actions by commit SHA (`actions/*` and `github/*` may use tags). Pass `${{ }}` values to `run:` steps through `env:`.
+- Dependabot (`.github/dependabot.yml`) tracks cargo, uv, docker (`Dockerfile`
+  base images) and github-actions weekly.
+- Checked locally with `plumber analyze` too (80/100): all file-level controls
+  pass. The open item is ISSUE-510, a repo setting (tag ruleset on all tags).
+  Restrict only deletion and non-fast-forward: `release_merge.sh` creates tags
+  with `GITHUB_TOKEN`, so restricting creations would break releases, and
+  personal repos cannot add GitHub Actions to the ruleset bypass list (same
+  decision as datoon, where this was verified).
 
 ## Gotchas
 
