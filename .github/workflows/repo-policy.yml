@@ -38,22 +38,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Validate PR title
-        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            feat
-            fix
-            chore
-            docs
-            refactor
-            test
-            ci
-            build
-            style
-            perf
-            revert
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|chore|docs|refactor|test|ci|build|style|perf|revert)(\([^()]+\))?!?: [^[:space:]].*$'
+          if [[ "$PR_TITLE" =~ $pattern ]]; then
+            echo "PR title OK: $PR_TITLE"
+            exit 0
+          fi
+
+          echo "Invalid PR title: $PR_TITLE"
+          echo "Expected: <type>(<optional scope>): <subject>, for example feat(cli): add context command"
+          exit 1
 
   commits:
     name: Commit Messages
