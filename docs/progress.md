@@ -348,13 +348,20 @@ The A/B/C search work (#298, #299) is paused until items 1–4 are done.
 | 3 | #292 elsewhere: macOS path, budget, parallel, docs | #292 | Done: symlinked root, file and new-directory cases; budget after repo-wide calls; 8 parallel status checks |
 | 4 | #294: description, saved queries, CHANGELOG | #294 | Done: both sentences kept; `run_saved_query` hits compacted; new `CHANGELOG.md` records the contract change |
 | 5 | #287: CLAUDE.md paragraphs, label after merge | #287 | Done: both kept; a label added after the merge needs a manual run (documented) |
-| 6 | #285 follow-ups: http Basic auth, `curl -q`, sync lock, `--max-filesize`, private temp dir, case-insensitive collisions | — | Next |
-| 7 | `is_likely_test_path` too broad | — | Pending |
-| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | — | Pending |
-| 9 | Bench fairness: grep baselines contain the answer | — | Pending |
+| 6 | #285 follow-ups: http Basic auth, `curl -q`, sync lock, `--max-filesize`, private temp dir, case-insensitive collisions | #305, #306 (new) | Done: #305 curl `-q`, private 0700 dump dir, body cap, WebDAV password needs https off loopback; #306 `state.lock` per source, case-only clashes skipped on case-insensitive mirrors |
+| 7 | `is_likely_test_path` too broad | #307 (new) | Done: needs a code extension and a test name; Rust files under `tests/` still count |
+| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | #308 (new) | Done: both return the fallback warning; lookup injectable for tests |
+| 9 | Bench fairness: grep baselines contain the answer | #309 (new) | Done: whole-repo baselines from the question words, paths scored on both sides, U8/D on shared facts |
 
 Merge notes: #296 and #294 both edit task D in `bench/tasks/organon.json`;
 whichever merges second needs a one-line merge (drop D's `xfail` and
 `xfail_checks`). #298 and #299 need the same after #296 (their tasks lose
-`xfail_checks` with the `xfail`). #304 and #302 touch the sync engine; #302
-gets a merge after #304.
+`xfail_checks` with the `xfail`). #304, #306 and #302 touch the sync engine;
+#308 and #294 both split `run_saved_query`; #309 edits task lines next to
+#296's and #294's. In each case the later PR gets a small merge from me.
+
+Open questions from this round (in the PRs):
+- #305: plain `http://` with a WebDAV password is refused off loopback, with
+  no opt-out. Add `allow_insecure_http` for LAN servers?
+- #307: no `#[cfg(test)]` content scan (inline test modules are the source
+  file itself). Wanted anyway?
