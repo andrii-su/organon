@@ -99,10 +99,19 @@ impl IgnoreSet {
             return true;
         }
 
-        // Layer 3: .organonignore gitignore rules
+        // Layer 3: .organonignore gitignore rules. A file inside an ignored
+        // directory (`logs/`) is ignored too, as in git and as the
+        // reconcile walk (which prunes ignored directories) already treats
+        // it. Only paths under the root may be matched against parents: the
+        // ignore crate panics otherwise.
         if let Some(gi) = &self.gitignore {
             let is_dir = path.is_dir();
-            if gi.matched(path, is_dir).is_ignore() {
+            let matched = if path.starts_with(gi.path()) {
+                gi.matched_path_or_any_parents(path, is_dir)
+            } else {
+                gi.matched(path, is_dir)
+            };
+            if matched.is_ignore() {
                 return true;
             }
         }
@@ -129,6 +138,23 @@ mod tests {
         assert!(rules.is_ignored(Path::new("/tmp/work/notes/.plan.md.organon-sync")));
         assert!(!rules.is_ignored(Path::new("/tmp/work/notes/plan.md")));
         assert!(!rules.is_ignored(Path::new("/tmp/work/notes/plan.md.conflict-1700000000")));
+    }
+
+    #[test]
+    fn files_inside_ignored_directories_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".organonignore"), "logs/\ngenerated\n*.tmp\n").unwrap();
+        std::fs::create_dir_all(root.join("logs/2026")).unwrap();
+        std::fs::create_dir_all(root.join("src/generated")).unwrap();
+        let rules = IgnoreSet::load(&root, &[]);
+        assert!(rules.is_ignored(&root.join("logs/2026/a.log")));
+        assert!(rules.is_ignored(&root.join("src/generated/api.rs")));
+        assert!(rules.is_ignored(&root.join("src/x.tmp")));
+        assert!(!rules.is_ignored(&root.join("src/main.rs")));
+        assert!(!rules.is_ignored(&root.join("logs.md")));
+        // Outside the root: no panic, no parent matching.
+        assert!(!rules.is_ignored(Path::new("/elsewhere/logs/a.log")));
     }
 
     #[test]
