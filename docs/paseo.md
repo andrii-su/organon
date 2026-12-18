@@ -12,15 +12,23 @@ pod paseo-0
 ├─ paseo (agents)          Claude Code runs `/opt/organon/bin/organon mcp`
 │                          per session (stdio), FTS + graph + history,
 │                          reads /workspace/.organon/entities.db
-└─ organon-indexer         `organon watch /home/paseo/.paseo/worktrees`
-                           with the Python layer: scan, embeddings,
-                           relations, FTS; writes /workspace/.organon
+├─ organon-watch           `organon watch --no-index`: Rust scan of
+│                          /home/paseo/.paseo/worktrees (graph, history)
+└─ organon-indexer         `organon index --watch 60`: Python layer,
+                           text, FTS, relations, embeddings
+both write /workspace/.organon; all three read /etc/organon/config.toml
 ```
 
-- **One indexer, many readers.** The indexer is a sidecar running the
-  published image (`ghcr.io/andrii-su/organon`), which already has the
-  Python layer. It has its own memory limit, so indexing cannot take the
-  agents' 10 Gi. Agents only read the index.
+- **One indexer, many readers.** Two sidecars run the published image
+  (`ghcr.io/andrii-su/organon`), which already has the Python layer. Each
+  has its own memory limit, so indexing cannot take the agents' 10 Gi,
+  and Kubernetes restarts each on its own (a crashed Python indexer is not
+  hidden behind a healthy watcher). Agents only read the index.
+- **Shared watch root.** A ConfigMap `organon-config` holds `config.toml`
+  with `[watch] roots = ["/home/paseo/.paseo/worktrees"]`; every container
+  points `ORGANON_CONFIG` at it. The watcher takes its root from there, and
+  agents' sessions use it to know their worktree is watched (otherwise
+  every answer says the scope is not under a watched root).
 - **No Python in the agent container.** The Paseo image is left as it is;
   an init container copies the organon binary (Debian bookworm, glibc
   2.36, same as the Paseo image) into an `emptyDir`. Without the Python
@@ -46,9 +54,9 @@ On a copy of this repository (144 files), debug build:
 | MCP session, hybrid search (Python worker per session) | 438 MB | 1.3 s per query, cold |
 
 So the agents stay on full-text search: a semantic worker per session
-would cost ~0.4 GB each with several agents at once. The sidecar gets
+would cost ~0.4 GB each with several agents at once. `organon-indexer` gets
 `requests: 256Mi`, `limits: 1536Mi` (headroom for larger repositories and
-embedding batches of 16 files).
+embedding batches of 16 files); `organon-watch` gets `limits: 256Mi`.
 
 Disk: the index for this repository is ~3 MB plus vectors; the embedding
 model (`BAAI/bge-small-en-v1.5`) is ~130 MB, downloaded once into
@@ -66,17 +74,23 @@ Agent side (`claude/paseo/config.json` in homelab, applied by
   "type": "stdio",
   "command": "/opt/organon/bin/organon",
   "args": ["mcp"],
-  "env": { "ORGANON_HOME": "/workspace/.organon" }
+  "env": {
+    "ORGANON_HOME": "/workspace/.organon",
+    "ORGANON_CONFIG": "/etc/organon/config.toml"
+  }
 }
 ```
 
 plus `mcp__organon` in the managed permission policy
 (`claude-policy.yaml`), or agents ask before every call.
 
-Sidecar:
+Sidecars:
 
-- `command: [organon, watch, /home/paseo/.paseo/worktrees]`
-- `ORGANON_HOME=/workspace/.organon`, `HF_HOME` and
+- `organon-watch`: `command: [organon, watch, --no-index]`;
+  `organon-indexer`: `command: [organon, index, --watch, '60']` (no path:
+  it indexes every entity in the database).
+- Both: `ORGANON_HOME=/workspace/.organon`,
+  `ORGANON_CONFIG=/etc/organon/config.toml`. Indexer: `HF_HOME` and
   `FASTEMBED_CACHE_PATH` under it, `UV_CACHE_DIR` under it too.
 - `UV_NO_SYNC=1`: the image's virtual environment is complete and owned by
   root; `uv run` must not try to update it as uid 1000.
@@ -86,7 +100,8 @@ Sidecar:
 ## Check after a deploy
 
 ```bash
-kubectl -n paseo logs paseo-0 -c organon-indexer | tail     # "indexed N files", indexer runs
+kubectl -n paseo logs paseo-0 -c organon-watch | tail       # "indexed N files" from the scan
+kubectl -n paseo logs paseo-0 -c organon-indexer | tail     # Python indexer passes
 kubectl -n paseo get pod paseo-0 -o jsonpath='{.status.containerStatuses[*].restartCount}'
 ```
 
