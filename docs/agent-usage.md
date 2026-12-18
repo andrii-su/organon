@@ -117,8 +117,11 @@ organon impact path/to/file.rs --depth 3
 organon cleanup --dry-run
 ```
 
-`organon context` produces the same shape as the `build_context` MCP tool and
-is useful for inspecting what the agent receives.
+`organon context` ranks the same files as the `build_context` MCP tool and is
+useful for inspecting what the agent receives. The MCP pack is more compact:
+each relation names only the other file (`to` or `from`), and history events
+carry `event`, `recorded_at` and, when known, `old_path`, `lifecycle` and
+`changed_line`. Use `get_history` for full records with diff text.
 
 `get_history` groups edits observed within five seconds into one event. For
 readable files up to 256 KiB it includes the changed text region with `before`,
