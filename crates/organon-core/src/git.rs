@@ -66,6 +66,56 @@ pub fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// One commit that touched a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    /// Abbreviated commit hash.
+    pub hash: String,
+    pub author: String,
+    /// Author date, `YYYY-MM-DD`.
+    pub date: String,
+    /// First line of the commit message.
+    pub subject: String,
+}
+
+/// The newest `limit` commits that touched `path` (following renames).
+///
+/// Empty when git is missing, the file is untracked or outside a repository:
+/// commit history is context, never a reason to fail a request.
+pub fn recent_commits(path: &Path, limit: usize) -> Vec<CommitInfo> {
+    let out = Command::new("git")
+        .args([
+            "log",
+            "--follow",
+            "-n",
+            &limit.to_string(),
+            "--format=%h%x1f%an%x1f%as%x1f%s",
+            "--",
+            &path.to_string_lossy(),
+        ])
+        .current_dir(path.parent().unwrap_or(Path::new(".")))
+        .output();
+    match out {
+        Ok(out) if out.status.success() => parse_commits(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_commits(stdout: &str) -> Vec<CommitInfo> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\u{1f}');
+            Some(CommitInfo {
+                hash: parts.next()?.to_string(),
+                author: parts.next()?.to_string(),
+                date: parts.next()?.to_string(),
+                subject: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn parse_git_log(stdout: &str) -> Option<GitFileMetadata> {
     let mut timestamps = Vec::new();
     let mut authors: HashMap<String, usize> = HashMap::new();
@@ -108,6 +158,50 @@ mod tests {
         assert_eq!(metadata.created_at, 100);
         assert_eq!(metadata.modified_at, 300);
         assert_eq!(metadata.top_author.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn parse_commits_splits_fields_and_skips_garbage() {
+        let commits =
+            parse_commits("abc123\x1fAlice\x1f2026-12-01\x1ffix: a \x1f b\nnot a commit\n");
+        assert_eq!(
+            commits,
+            vec![CommitInfo {
+                hash: "abc123".into(),
+                author: "Alice".into(),
+                date: "2026-12-01".into(),
+                subject: "fix: a \u{1f} b".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn recent_commits_reads_a_real_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .args(["-c", "user.name=Tester", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let file = dir.path().join("a.rs");
+        for (body, msg) in [("1", "feat: add a"), ("2", "fix: change a")] {
+            std::fs::write(&file, body).unwrap();
+            git(&["add", "a.rs"]);
+            git(&["commit", "-q", "-m", msg]);
+        }
+        let commits = recent_commits(&file, 5);
+        let subjects: Vec<_> = commits.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects, ["fix: change a", "feat: add a"]);
+        assert_eq!(commits[0].author, "Tester");
+        assert_eq!(recent_commits(&file, 1).len(), 1);
+        assert!(recent_commits(&dir.path().join("untracked.rs"), 5).is_empty());
     }
 
     #[test]

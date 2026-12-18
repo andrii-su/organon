@@ -216,7 +216,7 @@ Every entity carries its lifecycle and relationships, so agents never treat a 6-
 
 **Cursor** — add to `.cursor/mcp.json` in the project root (same shape). Full walkthroughs: [docs/claude-desktop.md](./docs/claude-desktop.md) · [docs/cursor.md](./docs/cursor.md).
 
-A session is scoped to the current directory by default; pass a path, `--scope <dir>`, or `--global` to widen it.
+A session is scoped to the current directory by default; pass a path, `--scope <dir>`, or `--global` to widen it. Tools that take a path or `path_prefix` accept it relative to the scope (`src/lib.rs`) or absolute; `..` cannot leave the scope.
 
 ### MCP Tools
 
@@ -228,6 +228,7 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 | `get_entity` | Full metadata and lifecycle state for a path |
 | `get_graph` | Import/reference graph rooted at a file |
 | `get_impact` | Reverse dependencies — what breaks if this file changes |
+| `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits |
 | `get_history` | Lifecycle and content-change history for a file |
 | `query_history_events` | Paged file events between inclusive UTC dates, optionally including the archive |
 | `get_file_content` | Read file text or a line window; large files are capped (20k chars by default) with `next_start_line` |
