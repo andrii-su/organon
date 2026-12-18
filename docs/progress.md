@@ -47,10 +47,15 @@ Independent, each from `main`:
 - #277 fix(search), stacked on #274: full-text queries containing `.`, `/`
   or `-` (`graph.rs`, `config.toml`, `search-mode`) failed with an FTS5
   syntax error, failing hybrid search too; words were AND-ed, so
-  natural-language queries found nothing. Now quoted words, OR-ed.
+  natural-language queries found nothing. Now quoted words, OR-ed, with the
+  scope filter applied in SQL before the limit (review fix: with OR, common
+  words could fill the limit with out-of-scope files).
 - #278 feat(mcp): paths relative to the session scope (`src/lib.rs`) were
   rejected as "outside MCP session scope"; now resolved against the scope,
   with `..` normalised so it cannot leave it.
+- #279 fix(duplicates): every empty file has the same hash, so
+  `find_duplicates` grouped unrelated empty files (on this repo its only
+  group was five empty `__init__.py`); empty files are now left out.
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -136,7 +141,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 29 PRs (#250–#278): 11 independent of each other, the rest in two stacks
+- 30 PRs (#250–#279): 12 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
