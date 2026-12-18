@@ -32,7 +32,22 @@ pub struct SyncOptions {
     pub max_object_bytes: u64,
     /// How to wait; tests replace it to run without sleeping.
     pub sleep: Box<dyn Fn(Duration)>,
+    /// A full listing may delete at most this percentage of the tracked
+    /// objects (when at least [`MASS_DELETE_MIN_TRACKED`] are tracked); a
+    /// listing with no objects at all may delete none. Above that, the
+    /// deletes are held back and reported, because an empty or partial
+    /// listing usually means a misconfiguration (a prefix typo, a moved
+    /// collection), not a deliberate wipe.
+    pub max_delete_percent: u8,
+    /// Apply the deletes even when the guard would hold them back
+    /// (`organon source sync --allow-mass-delete`).
+    pub allow_mass_delete: bool,
 }
+
+/// Default [`SyncOptions::max_delete_percent`].
+pub const DEFAULT_MAX_DELETE_PERCENT: u8 = 50;
+/// Mirrors smaller than this are guarded only against empty listings.
+pub const MASS_DELETE_MIN_TRACKED: usize = 10;
 
 /// Default `max_object_bytes`: the indexer's default file size limit.
 pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 100 * 1024 * 1024;
@@ -44,12 +59,15 @@ impl Default for SyncOptions {
             max_backoff: Duration::from_secs(60),
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
             sleep: Box::new(std::thread::sleep),
+            max_delete_percent: DEFAULT_MAX_DELETE_PERCENT,
+            allow_mass_delete: false,
         }
     }
 }
 
 /// What one sync did. Paths are relative to the mirror root.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SyncReport {
     pub created: usize,
     pub updated: usize,
@@ -63,8 +81,30 @@ pub struct SyncReport {
     /// failed to download or write (retried on the next sync).
     pub skipped: Vec<String>,
     pub pages: usize,
+    /// Deletes of a full listing that were not applied: the listing would
+    /// have removed all tracked objects, or more than
+    /// [`SyncOptions::max_delete_percent`] of them. See `held_reason`.
+    pub held_deletes: usize,
+    /// Why the deletes were held back, when they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
     /// The cursor had expired and a full listing was done instead.
     pub cursor_reset: bool,
+}
+
+/// How the last sync of a source ended (`organon source status`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SyncStatus {
+    /// Unix seconds when it finished.
+    pub finished_at: i64,
+    /// Objects mirrored now.
+    pub tracked: usize,
+    /// What it did, when it succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<SyncReport>,
+    /// Why it failed, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Mirrors one source into a directory.
@@ -96,6 +136,57 @@ impl SyncEngine {
 
     /// Pull every change since the saved cursor into the mirror.
     pub fn sync(
+        &mut self,
+        source: &mut dyn ChangeSource,
+        opts: &SyncOptions,
+    ) -> Result<SyncReport> {
+        let outcome = self.sync_inner(source, opts);
+        self.record(source.name(), &outcome);
+        outcome
+    }
+
+    /// Record how a sync ended, for [`SyncEngine::status`]; also for errors
+    /// before [`SyncEngine::sync`] could run (a missing secret). Failing to
+    /// record is logged: it must not turn a finished sync into an error.
+    pub fn record(&self, name: &str, outcome: &Result<SyncReport>) {
+        let recorded = match outcome {
+            Ok(report) => serde_json::to_string(report)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| self.state.set_last_sync(unix_now(), Some(&json), None)),
+            Err(e) => self
+                .state
+                .set_last_sync(unix_now(), None, Some(&format!("{e:#}"))),
+        };
+        if let Err(e) = recorded {
+            warn!("source {name}: recording the sync outcome: {e:#}");
+        }
+    }
+
+    /// How the last sync of the state at `state_db` ended, without creating
+    /// anything: `None` if the source was never synced.
+    pub fn status(state_db: &Path) -> Result<Option<SyncStatus>> {
+        if !state_db.exists() {
+            return Ok(None);
+        }
+        let state = State::open(state_db)?;
+        let tracked = state.keys()?.len();
+        let Some(last) = state.last_sync()? else {
+            return Ok(None);
+        };
+        let report = last
+            .report
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .context("reading the last sync report")?;
+        Ok(Some(SyncStatus {
+            finished_at: last.finished_at,
+            tracked,
+            report,
+            error: last.error,
+        }))
+    }
+
+    fn sync_inner(
         &mut self,
         source: &mut dyn ChangeSource,
         opts: &SyncOptions,
@@ -149,9 +240,22 @@ impl SyncEngine {
             }
         }
         if snapshot {
-            for key in self.state.keys()? {
-                if !seen.contains(&key) {
-                    self.delete(&key, &mut report)?;
+            let tracked = self.state.keys()?;
+            let gone: Vec<&String> = tracked.iter().filter(|k| !seen.contains(*k)).collect();
+            match mass_delete_reason(gone.len(), tracked.len(), seen.len(), opts) {
+                Some(reason) => {
+                    warn!(
+                        "source {}: holding back {} delete(s): {reason}",
+                        source.name(),
+                        gone.len()
+                    );
+                    report.held_deletes = gone.len();
+                    report.held_reason = Some(reason);
+                }
+                None => {
+                    for key in gone {
+                        self.delete(key, &mut report)?;
+                    }
                 }
             }
         }
@@ -169,7 +273,10 @@ impl SyncEngine {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(cursor) = cursor {
+        // With deletes held, keep the old cursor: the next sync must list
+        // everything again (a WebDAV root ETag cursor would skip the listing),
+        // so it holds them again or applies them with --allow-mass-delete.
+        if let Some(cursor) = cursor.filter(|_| report.held_reason.is_none()) {
             self.state.set_cursor(&cursor, unix_now())?;
         }
         info!(
@@ -384,6 +491,35 @@ impl SyncEngine {
             .to_string_lossy()
             .to_string()
     }
+}
+
+/// Why deleting `gone` of `tracked` objects after a full listing of `listed`
+/// objects looks like a mistake, or `None` when it may go ahead.
+fn mass_delete_reason(
+    gone: usize,
+    tracked: usize,
+    listed: usize,
+    opts: &SyncOptions,
+) -> Option<String> {
+    if gone == 0 || opts.allow_mass_delete {
+        return None;
+    }
+    if listed == 0 {
+        return Some(format!(
+            "the source listed no objects but {tracked} are mirrored; check the \
+             URL, prefix or folder, or sync with --allow-mass-delete if it was emptied"
+        ));
+    }
+    // Compared without dividing, so 101 of 200 is over a 50% limit.
+    let over = gone.saturating_mul(100) > tracked.saturating_mul(opts.max_delete_percent.into());
+    (tracked >= MASS_DELETE_MIN_TRACKED && over).then(|| {
+        format!(
+            "the listing would delete {gone} of {tracked} mirrored objects ({}%, \
+             limit {}%); sync with --allow-mass-delete if that is intended",
+            gone * 100 / tracked,
+            opts.max_delete_percent
+        )
+    })
 }
 
 /// Outcome of applying one change.
@@ -639,6 +775,7 @@ mod tests {
                 max_backoff: Duration::from_secs(30),
                 max_object_bytes: 1024,
                 sleep: Box::new(move |d| waits.borrow_mut().push(d)),
+                ..SyncOptions::default()
             }
         }
         fn sync(&mut self, src: &mut Fake) -> SyncReport {
@@ -700,6 +837,147 @@ mod tests {
         assert!(!fx.path("docs").exists(), "emptied directories are removed");
         assert!(fx.read("b").is_none());
         assert!(r.conflicts.is_empty());
+    }
+
+    fn snapshot_of(src: &mut Fake, keys: &[String], cursor: &str) {
+        let objects = keys
+            .iter()
+            .map(|k| Change::Upsert(src.blob(k, "v1", k)))
+            .collect();
+        src.page(objects, cursor, false, true);
+    }
+
+    #[test]
+    fn an_empty_listing_deletes_nothing() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        assert_eq!(fx.sync(&mut src).created, 3);
+
+        // A prefix typo, an emptied bucket, hrefs that no longer match:
+        // the listing comes back with no objects at all.
+        src.page(vec![], "c2", false, true);
+        let r = fx.sync(&mut src);
+        assert_eq!((r.deleted, r.held_deletes), (0, 3), "{r:?}");
+        assert!(r
+            .held_reason
+            .as_deref()
+            .unwrap()
+            .contains("listed no objects"));
+        assert!(
+            keys.iter().all(|k| fx.read(k).is_some()),
+            "the mirror is intact"
+        );
+    }
+
+    #[test]
+    fn deleting_most_of_a_mirror_needs_allow_mass_delete() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        fx.sync(&mut src);
+
+        // 11 of 20 gone (55% > 50%): held back.
+        snapshot_of(&mut src, &keys[..9], "c2");
+        let r = fx.sync(&mut src);
+        assert_eq!((r.deleted, r.held_deletes), (0, 11), "{r:?}");
+        assert!(r.held_reason.as_deref().unwrap().contains("11 of 20"));
+
+        // 10 of 20 (50%) is within the limit.
+        snapshot_of(&mut src, &keys[..10], "c3");
+        let r = fx.sync(&mut src);
+        assert_eq!((r.deleted, r.held_deletes), (10, 0), "{r:?}");
+
+        // Explicitly allowed: even an empty listing deletes.
+        src.page(vec![], "c4", false, true);
+        let opts = SyncOptions {
+            allow_mass_delete: true,
+            ..fx.opts()
+        };
+        let r = fx.engine.sync(&mut src, &opts).unwrap();
+        assert_eq!((r.deleted, r.held_deletes), (10, 0), "{r:?}");
+    }
+
+    #[test]
+    fn status_reports_the_last_sync_and_held_deletes() {
+        let mut fx = Fx::new();
+        let db = fx.dir.path().join("state.db");
+        assert_eq!(SyncEngine::status(&db).unwrap(), None, "never synced");
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        fx.sync(&mut src);
+        src.page(vec![], "c2", false, true);
+        let report = fx.sync(&mut src);
+
+        let st = SyncEngine::status(&db).unwrap().unwrap();
+        assert_eq!((st.tracked, st.error), (3, None));
+        assert_eq!(st.report.as_ref(), Some(&report));
+        assert_eq!(st.report.unwrap().held_deletes, 3);
+    }
+
+    #[test]
+    fn held_deletes_keep_the_old_cursor() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        fx.sync(&mut src);
+        src.page(vec![], "c2", false, true);
+        assert_eq!(fx.sync(&mut src).held_deletes, 3);
+        // The next sync starts from c1 again, so it lists everything (a
+        // WebDAV root ETag "c2" would have skipped the listing).
+        src.page(vec![], "c2", false, true);
+        let opts = SyncOptions {
+            allow_mass_delete: true,
+            ..fx.opts()
+        };
+        let r = fx.engine.sync(&mut src, &opts).unwrap();
+        assert_eq!(src.cursors_asked.last(), Some(&Some("c1".to_string())));
+        assert_eq!((r.deleted, r.held_deletes), (3, 0), "{r:?}");
+    }
+
+    #[test]
+    fn the_delete_limit_does_not_round_down() {
+        let opts = SyncOptions::default();
+        assert!(
+            mass_delete_reason(101, 200, 99, &opts).is_some(),
+            "50.5% > 50%"
+        );
+        assert!(mass_delete_reason(100, 200, 100, &opts).is_none());
+        let none = SyncOptions {
+            max_delete_percent: 0,
+            ..SyncOptions::default()
+        };
+        assert!(mass_delete_reason(1, 150, 149, &none).is_some());
+        assert!(mass_delete_reason(1, 5, 4, &none).is_none(), "small mirror");
+    }
+
+    #[test]
+    fn status_records_a_failed_sync() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        src.pages.push_back(Err(SourceError::Auth("denied".into())));
+        assert!(fx.engine.sync(&mut src, &fx.opts()).is_err());
+        let st = SyncEngine::status(&fx.dir.path().join("state.db"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.report, None);
+        assert!(st.error.unwrap().contains("denied"));
+    }
+
+    #[test]
+    fn small_mirrors_may_lose_most_files_but_not_all() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        fx.sync(&mut src);
+        snapshot_of(&mut src, &keys[..1], "c2");
+        let r = fx.sync(&mut src);
+        assert_eq!((r.deleted, r.held_deletes), (2, 0), "{r:?}");
     }
 
     #[test]
