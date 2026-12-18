@@ -13,7 +13,7 @@ use organon_core::{
     config::OrgConfig,
     entity::Entity,
     freshness,
-    graph::{entity_matches_filter, FindFilter, Graph},
+    graph::{entity_matches_filter, FindFilter, Graph, HistoryEntry, HistoryEventQuery},
     ignore::IgnoreSet,
     python, LockRecover,
 };
@@ -130,10 +130,15 @@ pub struct QueryFilesResponse {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryHistoryEventsRequest {
-    /// First UTC calendar date, inclusive (YYYY-MM-DD).
-    pub from_date: String,
-    /// Last UTC calendar date, inclusive (YYYY-MM-DD).
-    pub to_date: String,
+    /// First UTC calendar date, inclusive (YYYY-MM-DD). Give this or `since`.
+    pub from_date: Option<String>,
+    /// Last UTC calendar date, inclusive (YYYY-MM-DD). Default: no limit.
+    pub to_date: Option<String>,
+    /// Only events recorded at or after this unix time (seconds). Pass the
+    /// previous response's `latest` to see what changed since then.
+    pub since: Option<i64>,
+    /// `next_cursor` of the previous page; stable while new events arrive.
+    pub cursor: Option<String>,
     pub path_prefix: Option<String>,
     /// created, modified, renamed, deleted, or lifecycle.
     pub event: Option<String>,
@@ -144,9 +149,70 @@ pub struct QueryHistoryEventsRequest {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct QueryHistoryEventsResponse {
-    pub items: Vec<serde_json::Value>,
+    pub items: Vec<HistoryEventItem>,
     pub has_more: bool,
+    /// Pass as `cursor` for the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Newest `recorded_at` on this page: pass as `since` to poll for newer
+    /// events (events in that same second are returned again).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<i64>,
     pub coverage_note: String,
+}
+
+/// One history event, without content: `get_history` on the path has the
+/// changed text.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HistoryEventItem {
+    pub id: i64,
+    /// created, modified, renamed, deleted, or lifecycle.
+    pub event: String,
+    pub path: String,
+    pub recorded_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_lifecycle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_lifecycle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<i64>,
+    /// First changed line of a text change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_line: Option<usize>,
+    /// Lines replaced and lines written by that change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_lines: Option<usize>,
+    /// Intermediate changes may be missing before this event.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub observation_gap: bool,
+    /// Read from the history archive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+impl From<HistoryEntry> for HistoryEventItem {
+    fn from(entry: HistoryEntry) -> Self {
+        let change = entry.text_change.as_ref();
+        Self {
+            id: entry.id,
+            event: entry.event,
+            path: entry.path,
+            recorded_at: entry.recorded_at,
+            old_path: entry.old_path,
+            old_lifecycle: entry.old_lifecycle,
+            new_lifecycle: entry.new_lifecycle,
+            size_bytes: entry.size_bytes,
+            changed_line: change.map(|c| c.start_line),
+            removed_lines: change.map(|c| c.before.lines().count()),
+            added_lines: change.map(|c| c.after.lines().count()),
+            observation_gap: entry.observation_gap,
+            archived: entry.archived,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -646,44 +712,70 @@ impl McpService {
         &self,
         request: &QueryHistoryEventsRequest,
     ) -> Result<QueryHistoryEventsResponse> {
-        let from = NaiveDate::parse_from_str(&request.from_date, "%Y-%m-%d")?;
-        let to = NaiveDate::parse_from_str(&request.to_date, "%Y-%m-%d")?;
-        if to < from {
-            bail!("to_date must be on or after from_date");
+        let day_start = |date: &str| -> Result<i64> {
+            Ok(NaiveDate::parse_from_str(date, "%Y-%m-%d")?
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp())
+        };
+        let from_date = request.from_date.as_deref().map(day_start).transpose()?;
+        let to_exclusive = match request.to_date.as_deref() {
+            Some(date) => Some(
+                NaiveDate::parse_from_str(date, "%Y-%m-%d")?
+                    .succ_opt()
+                    .ok_or_else(|| anyhow::anyhow!("to_date is out of range"))?
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp(),
+            ),
+            None => None,
+        };
+        if from_date.is_none() && request.since.is_none() {
+            bail!("give from_date or since");
         }
-        let from_timestamp = from.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-        let to_exclusive = to
-            .succ_opt()
-            .ok_or_else(|| anyhow::anyhow!("to_date is out of range"))?
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp();
+        let from = from_date.max(request.since);
+        if let (Some(from), Some(to)) = (from_date, to_exclusive) {
+            if to <= from {
+                bail!("to_date must be on or after from_date");
+            }
+        }
         if let Some(event) = request.event.as_deref() {
             if !["created", "modified", "renamed", "deleted", "lifecycle"].contains(&event) {
                 bail!("invalid event '{event}'");
             }
         }
+        let before = request
+            .cursor
+            .as_deref()
+            .map(parse_history_cursor)
+            .transpose()?;
         let prefix = self.effective_prefix(request.path_prefix.as_deref())?;
         let limit = request.limit.unwrap_or(20).clamp(1, MAX_MCP_RESULTS);
-        let mut entries = self.open_graph()?.find_history_events(
-            from_timestamp,
+        let mut entries = self.open_graph()?.find_history_events(&HistoryEventQuery {
+            from,
             to_exclusive,
-            prefix.as_deref(),
-            request.event.as_deref(),
-            request.include_archive.unwrap_or(false),
+            path_prefix: prefix.as_deref(),
+            event: request.event.as_deref(),
+            include_archive: request.include_archive.unwrap_or(false),
+            before,
             limit,
-            request.offset.unwrap_or(0),
-        )?;
+            offset: request.offset.unwrap_or(0),
+        })?;
         let has_more = entries.len() > limit;
         entries.truncate(limit);
+        let next_cursor = has_more
+            .then(|| entries.last())
+            .flatten()
+            .map(|last| format!("{}:{}", last.recorded_at, last.id));
+        let latest = entries.iter().map(|entry| entry.recorded_at).max();
         Ok(QueryHistoryEventsResponse {
-            items: entries
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<serde_json::Result<Vec<_>>>()?,
+            items: entries.into_iter().map(HistoryEventItem::from).collect(),
             has_more,
-            coverage_note: "UTC calendar dates are inclusive. Scope filters the recorded path, so a rename out of scope may be absent. Events reflect watcher observations; observation_gap=true means intermediate changes may be missing. Archived events appear only with include_archive=true.".to_string(),
+            next_cursor,
+            latest,
+            coverage_note: "Newest first. UTC calendar dates are inclusive. Scope filters the recorded path, so a rename out of scope may be absent. Events reflect watcher observations; observation_gap=true means intermediate changes may be missing. Archived events appear only with include_archive=true.".to_string(),
         })
     }
 
@@ -1658,6 +1750,14 @@ impl McpService {
     }
 }
 
+/// Parse a `next_cursor` (`<recorded_at>:<id>`).
+fn parse_history_cursor(cursor: &str) -> Result<(i64, i64)> {
+    cursor
+        .split_once(':')
+        .and_then(|(at, id)| Some((at.parse().ok()?, id.parse().ok()?)))
+        .ok_or_else(|| anyhow::anyhow!("invalid cursor '{cursor}'"))
+}
+
 fn bridge_invocation(root: &Path) -> python::PythonInvocation {
     python::python_invocation_in(root, &["-m", "ai.bridge"])
 }
@@ -1788,7 +1888,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Find observed file history events between inclusive UTC dates (YYYY-MM-DD), optionally including archived events. Filter by scope and event; results are paged and show observation gaps."
+        description = "Find observed file history events, newest first: between inclusive UTC dates (YYYY-MM-DD) or since a unix time (pass `latest` back as `since` to see what changed). Filter by scope and event; page with `next_cursor`. Items have no content: call get_history on a path for the changed text."
     )]
     async fn query_history_events(
         &self,
@@ -2651,8 +2751,10 @@ mod tests {
                 .unwrap();
         }
         let mut request = QueryHistoryEventsRequest {
-            from_date: "2026-11-01".to_string(),
-            to_date: "2026-11-02".to_string(),
+            from_date: Some("2026-11-01".to_string()),
+            to_date: Some("2026-11-02".to_string()),
+            since: None,
+            cursor: None,
             path_prefix: None,
             event: None,
             include_archive: Some(true),
@@ -2660,13 +2762,13 @@ mod tests {
             offset: Some(0),
         };
         let page = service.query_history_events(&request).unwrap();
-        assert_eq!(page.items[0]["event"], "modified");
-        assert_eq!(page.items[0]["observation_gap"], true);
+        assert_eq!(page.items[0].event, "modified");
+        assert!(page.items[0].observation_gap);
         assert!(page.has_more);
         request.offset = Some(1);
         let page = service.query_history_events(&request).unwrap();
-        assert_eq!(page.items[0]["event"], "created");
-        assert_eq!(page.items[0]["archived"], true);
+        assert_eq!(page.items[0].event, "created");
+        assert!(page.items[0].archived);
         assert!(!page.has_more);
         request.offset = None;
         request.include_archive = Some(false);
@@ -2682,7 +2784,70 @@ mod tests {
         request.path_prefix = Some("/tmp/other".to_string());
         assert!(service.query_history_events(&request).is_err());
         request.path_prefix = None;
-        request.to_date = "2026-10-31".to_string();
+        request.to_date = Some("2026-10-31".to_string());
+        assert!(service.query_history_events(&request).is_err());
+    }
+
+    #[test]
+    fn query_history_events_since_and_cursor() {
+        let (service, _graph, file) = temp_scoped_service("/tmp/work");
+        let connection = rusqlite::Connection::open(file.path()).unwrap();
+        let change = r#"{"start_line":3,"before":"a\nb\n","after":"x\n"}"#;
+        for (id, at) in [(1, 100), (2, 200), (3, 200), (4, 300)] {
+            connection
+                .execute(
+                    "INSERT INTO entity_history (id, entity_id, path, event, recorded_at, text_change, observation_gap)
+                     VALUES (?1, 'id', '/tmp/work/a.rs', 'modified', ?2, ?3, 0)",
+                    rusqlite::params![id, at, change],
+                )
+                .unwrap();
+        }
+        let mut request = QueryHistoryEventsRequest {
+            from_date: None,
+            to_date: None,
+            since: Some(200),
+            cursor: None,
+            path_prefix: None,
+            event: None,
+            include_archive: None,
+            limit: Some(2),
+            offset: None,
+        };
+        let page = service.query_history_events(&request).unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, [4, 3]);
+        assert_eq!(page.latest, Some(300));
+        assert_eq!(page.next_cursor.as_deref(), Some("200:3"));
+        // A new event arrives between pages; the cursor page is unaffected.
+        connection
+            .execute(
+                "INSERT INTO entity_history (id, entity_id, path, event, recorded_at, observation_gap)
+                 VALUES (5, 'id', '/tmp/work/a.rs', 'deleted', 400, 0)",
+                [],
+            )
+            .unwrap();
+        request.cursor = page.next_cursor;
+        let page = service.query_history_events(&request).unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, [2]);
+        assert!(!page.has_more);
+        // Items carry line counts, not the changed text.
+        let item = serde_json::to_value(&page.items[0]).unwrap();
+        assert_eq!(item["changed_line"], 3);
+        assert_eq!(
+            (item["removed_lines"].clone(), item["added_lines"].clone()),
+            (2.into(), 1.into())
+        );
+        assert!(item.get("text_change").is_none() && item.get("observation_gap").is_none());
+
+        request.since = None;
+        request.cursor = None;
+        assert!(
+            service.query_history_events(&request).is_err(),
+            "needs from_date or since"
+        );
+        request.since = Some(0);
+        request.cursor = Some("garbage".into());
         assert!(service.query_history_events(&request).is_err());
     }
 
