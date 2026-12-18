@@ -308,3 +308,15 @@ Open: the agents ignored organon because Claude Code defers MCP tools
 behind ToolSearch. A short "use organon for X" line in the project
 CLAUDE.md, or a skill, may matter more than any tool change; worth one
 live run after A–C merge.
+
+### Item 7 (change sources), after #285
+
+- #301: source revision and author per synced version (git: newest commit
+  per file, merges only for conflict resolutions); MCP `get_history` marks
+  events with `source_revision` / `source_author`, `prepare_edit` adds
+  `source` and warns that a sync replaces local edits. Touches `prepare.rs`
+  like #292: whichever merges second gets a small merge from me.
+- Next, each from `main`: a token-file helper for OAuth sources (an access
+  token read from a file that an external refresher keeps current), then
+  Drive, Dropbox and OneDrive on it; WebDAV RFC 6578 deltas; an rclone
+  S3/WebDAV check in a weekly workflow (see the open question above).
