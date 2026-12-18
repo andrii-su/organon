@@ -120,9 +120,16 @@ queue. Those earlier branches were merged into the later ones and the
 conflicts resolved, with tests rerun:
 
 - #254 ← #252; #262 ← #253; #267 ← #264; #273 ← #254;
-  #275 ← #253, #273, #277; #278 ← #254; #279 ← #275; #256 ← #254;
+  #275 ← #253, #273, #277; #278 ← #254; #279 ← #275; #256 ← #254, #278 (#278 removed
+  `normalize_request_path`, which `prepare_edit` called; it now uses
+  `resolve_path` from #278);
 - #270 ← #271; #260 ← #259; #269 ← #260; #261 ← #269; #265 ← #261;
   #268 ← #265.
+
+Check: the whole queue merged onto `main` in order, with no conflicts;
+on that tree `cargo clippy -D warnings`, `cargo test` (except the local-only
+`python_root`), pytest (310), `tests/mcp_smoke.py` and
+`tests/organon_contract.py` all pass.
 
 Until the earlier PR is merged, a later PR's "Files changed" tab also
 shows the earlier PR's changes. Merging out of order merges those changes
