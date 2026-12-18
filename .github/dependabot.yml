@@ -17,6 +17,12 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    ignore:
+      # A new Python minor needs wheels for every dependency first (3.15
+      # had no onnxruntime wheel, #236); bump it by hand. Patch releases and
+      # digest updates still come through.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
