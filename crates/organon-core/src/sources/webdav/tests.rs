@@ -79,6 +79,9 @@ struct Dav {
     /// Answer the next N requests with 429.
     throttle: usize,
     gets: usize,
+    propfinds: usize,
+    /// Act like plain WebDAV: collections have no `oc:fileid`.
+    plain: bool,
 }
 
 impl Dav {
@@ -93,8 +96,21 @@ impl Dav {
         let mut out = String::from(
             r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">"#,
         );
+        // Like Nextcloud: a collection's ETag changes with anything below it.
         let collection = |href: &str| {
-            format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+            let rel = percent_decode(href.strip_prefix(BASE).unwrap_or("")).unwrap();
+            let tag: String = self
+                .files
+                .iter()
+                .filter(|(p, _)| p.starts_with(&rel))
+                .map(|(p, (_, etag, _))| format!("{p}={etag};"))
+                .collect();
+            let id = if self.plain {
+                String::new()
+            } else {
+                format!("<oc:fileid>dir-{}</oc:fileid>", rel.len())
+            };
+            format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>&quot;{:x}&quot;</d:getetag>{id}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", tag.len() * 7919 + tag.bytes().map(usize::from).sum::<usize>())
         };
         out.push_str(&collection(dir));
         let mut subdirs = std::collections::BTreeSet::new();
@@ -164,6 +180,7 @@ fn serve(dav: Arc<Mutex<Dav>>) -> String {
             } else if header("authorization").as_deref() != Some(AUTH) {
                 (401, "", String::new())
             } else if method == "PROPFIND" {
+                dav.propfinds += 1;
                 (207, "", dav.propfind(target))
             } else if method == "GET" {
                 dav.gets += 1;
@@ -258,4 +275,46 @@ fn wrong_credentials_are_an_auth_error() {
 fn rejects_non_http_urls() {
     assert!(WebDavSource::new("x", "file:///etc", CurlTransport::new(None)).is_err());
     assert!(WebDavSource::new("x", "cloud.example.com/dav", CurlTransport::new(None)).is_err());
+}
+
+#[test]
+fn unchanged_nextcloud_root_ends_the_sync_after_one_request() {
+    for plain in [false, true] {
+        let dav = Arc::new(Mutex::new(Dav {
+            plain,
+            ..Dav::default()
+        }));
+        {
+            let mut d = dav.lock().unwrap();
+            d.put("a/one.txt", "1", "one");
+            d.put("b/c/two.txt", "2", "two");
+        }
+        let url = serve(dav.clone());
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        let mut engine = SyncEngine::open(&mirror, &tmp.path().join("state.db")).unwrap();
+        let creds = Some(("me".to_string(), "s3cret".to_string()));
+        let mut source = WebDavSource::new("cloud", &url, CurlTransport::new(creds)).unwrap();
+        engine.sync(&mut source, &no_sleep()).unwrap();
+        let full_walk = std::mem::take(&mut dav.lock().unwrap().propfinds);
+        assert_eq!(full_walk, 4, "root, a/, b/, b/c/");
+
+        let r = engine.sync(&mut source, &no_sleep()).unwrap();
+        let expected = if plain { full_walk } else { 1 };
+        assert_eq!(
+            std::mem::take(&mut dav.lock().unwrap().propfinds),
+            expected,
+            "plain={plain}"
+        );
+        assert_eq!((r.created, r.updated, r.deleted), (0, 0, 0));
+
+        // A change deep down changes the root ETag: walk again.
+        dav.lock().unwrap().put("b/c/two.txt", "2", "two, edited");
+        let r = engine.sync(&mut source, &no_sleep()).unwrap();
+        assert_eq!(r.updated, 1, "plain={plain}: {r:?}");
+        assert_eq!(
+            std::fs::read_to_string(mirror.join("b/c/two.txt")).unwrap(),
+            "two, edited"
+        );
+    }
 }
