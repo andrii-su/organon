@@ -319,3 +319,32 @@ fn unchanged_nextcloud_root_ends_the_sync_after_one_request() {
         );
     }
 }
+
+#[test]
+fn hrefs_match_the_base_whatever_their_percent_encoding() {
+    let source = WebDavSource::new(
+        "cloud",
+        "https://cloud.example.com/dav/caf%c3%a9/",
+        CurlTransport::new(None),
+    )
+    .unwrap();
+    // The server answers with upper-case escapes, or none at all.
+    for href in [
+        "/dav/caf%C3%A9/notes/a%20b.md",
+        "https://cloud.example.com/dav/caf\u{e9}/notes/a%20b.md",
+        "/dav/caf%c3%a9/notes/a b.md",
+    ] {
+        assert_eq!(
+            source.relative(href).as_deref(),
+            Some("notes/a b.md"),
+            "{href}"
+        );
+    }
+    assert_eq!(
+        source.relative("/dav/caf%C3%A9/"),
+        None,
+        "the collection itself"
+    );
+    assert_eq!(source.relative("/dav/caf%C3%A9"), None);
+    assert_eq!(source.relative("/dav/cafe/x.md"), None, "outside the base");
+}

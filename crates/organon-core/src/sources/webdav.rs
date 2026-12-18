@@ -29,6 +29,9 @@ pub struct WebDavSource<T: HttpTransport> {
     origin: String,
     /// Percent-encoded path of the collection, ending in `/`.
     base_path: String,
+    /// `base_path` decoded: hrefs are compared decoded, since servers and
+    /// proxies encode paths differently (`%c3%a9` vs `%C3%A9`, `~` vs `%7E`).
+    base_decoded: String,
     transport: T,
 }
 
@@ -50,10 +53,12 @@ impl<T: HttpTransport> WebDavSource<T> {
         if !base_path.ends_with('/') {
             base_path.push('/');
         }
+        let base_decoded = percent_decode(&base_path).unwrap_or_else(|| base_path.clone());
         Ok(Self {
             name: name.to_string(),
             origin: format!("{scheme}://{host}"),
             base_path,
+            base_decoded,
             transport,
         })
     }
@@ -88,9 +93,12 @@ impl<T: HttpTransport> WebDavSource<T> {
             Some((_, rest)) => &rest[rest.find('/')?..],
             None => href,
         };
-        let rel = path.strip_prefix(&self.base_path)?;
-        let rel = percent_decode(rel.trim_end_matches('/'))?;
-        (!rel.is_empty()).then_some(rel)
+        let decoded = percent_decode(path)?;
+        let rel = decoded
+            .strip_prefix(&self.base_decoded)
+            .or_else(|| (decoded == self.base_decoded.trim_end_matches('/')).then_some(""))?;
+        let rel = rel.trim_end_matches('/');
+        (!rel.is_empty()).then(|| rel.to_string())
     }
 }
 
@@ -121,9 +129,12 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                     .iter()
                     .find(|e| {
                         e.file_id.is_some()
-                            && href_path(&e.href).is_some_and(|p| {
-                                p.trim_end_matches('/') == self.base_path.trim_end_matches('/')
-                            })
+                            && href_path(&e.href)
+                                .and_then(|p| percent_decode(&p))
+                                .is_some_and(|p| {
+                                    p.trim_end_matches('/')
+                                        == self.base_decoded.trim_end_matches('/')
+                                })
                     })
                     .and_then(|e| e.etag.clone())
                     .map(|etag| format!("etag:{etag}"));
