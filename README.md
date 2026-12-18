@@ -116,9 +116,12 @@ say so in `warnings`, and that index is built by the Python indexer, so a
 binary-only install searches only an index made elsewhere, e.g. by an indexer
 sidecar).
 
-Each pull request merged into `main` receives a SemVer patch release after CI
-and package smoke checks pass. The release tag points to a version-synchronized
-commit based on that merge; GitHub Releases and the Docker image are published
+A pull request labelled `release` gets a SemVer patch release when it is merged
+into `main` and CI and package smoke checks pass; merges without the label ship
+with the next release. To release `main` without a labelled merge, run the
+"Package smoke" workflow by hand with `release` checked; do the same if the
+label was added after the merge (it is read only when the release job starts). The release tag
+points to a version-synchronized commit based on that merge; GitHub Releases and the Docker image are published
 from the tag. Direct pushes to `main` do not create releases.
 The published binaries and image are checked against that tag and include
 verifiable build attestations; see [CI and release checks](docs/ci.md).
