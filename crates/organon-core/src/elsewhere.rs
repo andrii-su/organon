@@ -73,11 +73,13 @@ struct Worktree {
 ///
 /// Commits older than `window_days` are ignored (abandoned and squash-merged
 /// branches keep their commits forever), and a window of 0 turns the whole
-/// check off; `budget` bounds the time spent on per-worktree status checks.
-/// Outside git, or when git fails, the answer is empty: this is context,
-/// never a reason to fail a request.
+/// check off. `budget` is a deadline for the per-worktree status checks (a
+/// check still running at the deadline is stopped and counted as skipped);
+/// the few repository-wide git calls before them are not budgeted. Outside
+/// git, or when git fails, the answer is empty: this is context, never a
+/// reason to fail a request.
 pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Elsewhere {
-    let started = Instant::now();
+    let deadline = Instant::now() + budget;
     let Some(dir) = file.parent().filter(|_| window_days > 0) else {
         return Elsewhere::default();
     };
@@ -97,13 +99,11 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
     let worktrees = git(&own_root, &["worktree", "list", "--porcelain"])
         .map(|out| parse_worktrees(&out))
         .unwrap_or_default();
-    let own_branch = worktrees
-        .iter()
-        .find(|w| canonical(&w.path) == own_root)
-        .and_then(|w| w.branch.clone());
-    let remotes: Vec<String> = git(&own_root, &["remote"])
+    let mut remotes: Vec<String> = git(&own_root, &["remote"])
         .map(|out| out.lines().map(str::to_string).collect())
         .unwrap_or_default();
+    // Longest first, so remote `a/b` wins over `a` for `a/b/feat`.
+    remotes.sort_by_key(|r| std::cmp::Reverse(r.len()));
 
     let since = format!("--since={window_days}.days");
     let mut by_branch: BTreeMap<String, Change> = BTreeMap::new();
@@ -138,7 +138,12 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
         }
         // A branch whose copy of the file equals ours cannot conflict on it:
         // usually a branch merged by squash, or one that copied our change.
-        for branch in same_content_as_head(&own_root, &rel_arg, &sources) {
+        let same = if rel_arg.contains('\n') {
+            Vec::new() // cat-file reads one object name per line
+        } else {
+            same_content_as_head(&own_root, &rel_arg, &sources)
+        };
+        for branch in same {
             if let Some(change) = by_branch.get_mut(&branch) {
                 change.commits = 0;
                 change.last = None;
@@ -148,15 +153,7 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
 
     let mut skipped_worktrees = 0;
     for worktree in worktrees.iter().filter(|w| canonical(&w.path) != own_root) {
-        let branch = worktree
-            .branch
-            .clone()
-            .unwrap_or_else(|| "(detached)".to_string());
-        if started.elapsed() > budget {
-            skipped_worktrees += 1;
-            continue;
-        }
-        let status = git(
+        let status = match git_until(
             &worktree.path,
             &[
                 "status",
@@ -165,11 +162,23 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
                 "--",
                 &rel_arg,
             ],
-        )
-        .and_then(|out| out.lines().next().map(describe_status));
-        let change = by_branch
-            .entry(branch.clone())
-            .or_insert_with(|| Change::new(branch));
+            deadline,
+        ) {
+            Some(out) => out.and_then(|out| out.lines().next().map(describe_status)),
+            None => {
+                skipped_worktrees += 1;
+                continue;
+            }
+        };
+        // Detached worktrees have no branch to share an entry with.
+        let (key, branch) = match &worktree.branch {
+            Some(branch) => (branch.clone(), branch.clone()),
+            None => (
+                format!("\0{}", worktree.path.display()),
+                "(detached)".to_string(),
+            ),
+        };
+        let change = by_branch.entry(key).or_insert_with(|| Change::new(branch));
         change.worktree = Some(worktree.path.clone());
         if let Some(status) = status {
             change.minutes_ago = minutes_since_modified(&worktree.path.join(&rel));
@@ -179,7 +188,6 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
 
     let mut changes: Vec<Change> = by_branch
         .into_values()
-        .filter(|c| own_branch.as_deref() != Some(c.branch.as_str()))
         .filter(|c| c.uncommitted.is_some() || c.commits > 0)
         .collect();
     changes.sort_by(|a, b| {
@@ -226,13 +234,22 @@ pub fn conflict_warning(elsewhere: &Elsewhere) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+/// A git command in `dir` that never takes optional locks (`git status`
+/// would otherwise refresh another agent's index and hold its
+/// `index.lock`) and reads paths literally (`app/[id]/page.tsx` is a file,
+/// not a glob).
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["--no-optional-locks", "--literal-pathspecs"])
+        .args(args)
+        .current_dir(dir);
+    command
+}
+
 /// Run git in `dir`; trimmed stdout on success.
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let out = git_command(dir, args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
@@ -240,9 +257,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// Run git in `dir` with `input` on stdin; trimmed stdout on success.
 fn git_with_input(dir: &Path, args: &[&str], input: &str) -> Option<String> {
-    let mut child = Command::new("git")
-        .args(args)
-        .current_dir(dir)
+    let mut child = git_command(dir, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -258,6 +273,39 @@ fn git_with_input(dir: &Path, args: &[&str], input: &str) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+}
+
+/// Run git in `dir`, stopping it at `deadline`: `None` when it was stopped
+/// (or never started because the deadline had passed), else its result as
+/// in [`git`]. For commands with small output (it is read after exit).
+fn git_until(dir: &Path, args: &[&str], deadline: Instant) -> Option<Option<String>> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let Ok(mut child) = git_command(dir, args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Some(None);
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(_) => return Some(None),
+        }
+    }
+    Some(child.wait_with_output().ok().and_then(|out| {
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }))
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -506,6 +554,20 @@ mod tests {
         );
         assert_eq!(found.skipped_worktrees, 0);
 
+        // Two detached worktrees, one dirty: separate entries, the dirty one
+        // with its own path.
+        git(&me, &["worktree", "add", "-q", "--detach", "../d1"]);
+        git(&me, &["worktree", "add", "-q", "--detach", "../d2"]);
+        std::fs::write(root.join("d1/b.rs"), "detached edit\n").unwrap();
+        let detached = changes_elsewhere(&me.join("b.rs"), 14, Duration::from_secs(10));
+        assert_eq!(detached.changes.len(), 1);
+        assert_eq!(detached.changes[0].branch, "(detached)");
+        assert_eq!(
+            detached.changes[0].worktree.as_deref().map(canonical),
+            Some(canonical(&root.join("d1")))
+        );
+        std::fs::write(root.join("d1/b.rs"), "2\n").unwrap();
+
         // A file in a subdirectory: pathspecs must not be taken relative to it.
         let nested = changes_elsewhere(&me.join("src/c.rs"), 14, Duration::from_secs(10));
         let nested: Vec<_> = nested
@@ -515,9 +577,29 @@ mod tests {
             .collect();
         assert_eq!(nested, [("busy", true, 0), ("done", false, 1)]);
 
-        // From the busy worktree, our own uncommitted edit is not "elsewhere".
+        // From the busy worktree, our own uncommitted edit is not "elsewhere"
+        // (our own branch is still reported when its remote copy moved on).
         let from_busy = changes_elsewhere(&root.join("busy/a.rs"), 14, Duration::from_secs(10));
         assert!(from_busy.changes.iter().all(|c| c.branch != "busy"));
+
+        // Upstream `main` moved on: reported as `main`, not `origin/HEAD`.
+        std::fs::write(upstream.join("u.rs"), "upstream\n").unwrap();
+        git(&upstream, &["add", "u.rs"]);
+        git(&upstream, &["commit", "-qm", "feat: upstream u"]);
+        git(&me, &["fetch", "-q"]);
+        let behind = changes_elsewhere(&me.join("u.rs"), 14, Duration::from_secs(10));
+        let names: Vec<_> = behind.changes.iter().map(|c| c.branch.as_str()).collect();
+        assert_eq!(names, ["main"]);
+
+        // Glob characters in a path are literal: `[c].rs` is not `c.rs`.
+        std::fs::write(me.join("src/[c].rs"), "1\n").unwrap();
+        git(&me, &["add", "--", ":(literal)src/[c].rs"]);
+        git(&me, &["commit", "-qm", "add [c].rs"]);
+        assert!(
+            changes_elsewhere(&me.join("src/[c].rs"), 14, Duration::from_secs(10))
+                .changes
+                .is_empty()
+        );
 
         // Untouched file, a zero window, a file outside git: nothing.
         assert!(
@@ -537,6 +619,6 @@ mod tests {
 
         // No time left: worktrees are counted, not checked.
         let rushed = changes_elsewhere(&me.join("a.rs"), 14, Duration::ZERO);
-        assert_eq!(rushed.skipped_worktrees, 2);
+        assert_eq!(rushed.skipped_worktrees, 4);
     }
 }
