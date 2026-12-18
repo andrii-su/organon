@@ -26,6 +26,8 @@ Notes for agents working on this repo. Keep them short and current.
 - With `CARGO_TARGET_DIR` outside the repo, set `ORGANON_PYTHON_PROJECT=<repo>`
   for `cargo test`; `tests/python_root.rs` still fails there because it needs
   the binary inside the repo (CI covers it).
+- Agent benchmark (organon vs grep on U1–U8, CI thresholds): `tools/agent_bench.py`,
+  tasks in `bench/tasks/`, workflow `agent-bench.yml`.
 - Agent cost and latency per MCP call: `tools/mcp_cost.py <binary> <scope>
   <calls.json>`. Baseline and use cases: `docs/agent-use-cases.md`. Progress
   log: `docs/progress.md`.

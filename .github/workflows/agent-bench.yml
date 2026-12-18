@@ -1,0 +1,96 @@
+name: Agent benchmark
+
+# Answers the agent use cases U1–U8 (docs/agent-use-cases.md) on this
+# repository and on itsdangerous (pinned), with organon's MCP tools and with
+# a grep/git baseline, and fails when organon's recall, tokens or latency
+# cross the thresholds in bench/tasks/*.json.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "ai/**"
+      - "crates/**"
+      - "bench/**"
+      - "tools/agent_bench.py"
+      - "tools/mcp_cost.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/agent-bench.yml"
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: Organon vs grep on U1–U8
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # prepare_edit reports recent commits: give it history.
+          fetch-depth: 50
+
+      - name: Install Rust toolchain
+        # rustup ships with GitHub-hosted runners; installing through it
+        # avoids a third-party action that downloads rustup at run time.
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Cache embedding model
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/fastembed-cache
+          key: ${{ runner.os }}-fastembed-bge-small-en-v1.5
+
+      - name: Install Python deps
+        run: uv sync --locked --group dev
+
+      - name: Build Organon
+        run: cargo build --locked --bin organon
+
+      - name: Fetch itsdangerous
+        env:
+          DEST: ${{ runner.temp }}/itsdangerous
+        # The repository and commit are pinned in the task file.
+        run: |
+          source=$(jq -r .source bench/tasks/itsdangerous.json)
+          commit=$(jq -r .commit bench/tasks/itsdangerous.json)
+          git init -q "$DEST"
+          git -C "$DEST" fetch -q --depth 200 "$source" "$commit"
+          git -C "$DEST" checkout -q FETCH_HEAD
+
+      - name: Run the benchmark
+        env:
+          ORGANON_HOME: ${{ runner.temp }}/organon-home
+          FASTEMBED_CACHE_PATH: ${{ runner.temp }}/fastembed-cache
+          ITSDANGEROUS: ${{ runner.temp }}/itsdangerous
+        run: |
+          status=0
+          uv run --locked --group dev python tools/agent_bench.py target/debug/organon . \
+            bench/tasks/organon.json --index >> "$GITHUB_STEP_SUMMARY" || status=1
+          uv run --locked --group dev python tools/agent_bench.py target/debug/organon "$ITSDANGEROUS" \
+            bench/tasks/itsdangerous.json --index >> "$GITHUB_STEP_SUMMARY" || status=1
+          cat "$GITHUB_STEP_SUMMARY"
+          exit "$status"
