@@ -88,10 +88,13 @@ pub struct SearchExplanation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fts_contribution: Option<f64>,
     /// Query terms (lowercase) found verbatim in the file path
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_terms: Vec<String>,
     /// True when at least one query term appears in the file path
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_match: bool,
-    /// Content snippet stored in the vector index
+    /// Content snippet stored in the vector index (internal: used by
+    /// `build_context`, left out of `search_files` answers)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_preview: Option<String>,
     /// 2–5 human-readable reason lines
@@ -1244,7 +1247,11 @@ impl McpService {
         let sq = store
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("no saved query named '{name}'"))?;
+        self.run_query_spec(sq)
+    }
 
+    /// Run one saved query (`kind`, `query`, `mode`, filters, `limit`).
+    fn run_query_spec(&self, sq: &serde_json::Value) -> Result<RunSavedQueryResponse> {
         let kind = sq["kind"].as_str().unwrap_or("find");
         let limit = sq
             .get("limit")
@@ -1296,7 +1303,10 @@ impl McpService {
                 let items: Vec<serde_json::Value> = self
                     .search_files(&query_str, limit, None, mode, &filter, false)?
                     .into_iter()
-                    .filter_map(|h| serde_json::to_value(h).ok())
+                    .filter_map(|mut h| {
+                        compact_hit(&mut h);
+                        serde_json::to_value(h).ok()
+                    })
                     .collect();
                 let total = items.len();
                 Ok(RunSavedQueryResponse {
@@ -2168,7 +2178,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for per-hit score breakdown. Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
+        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for a short per-hit score breakdown (off by default). Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
     )]
     async fn search_files(
         &self,
@@ -2194,7 +2204,8 @@ impl OrganonMcpServer {
                 &metadata_filter,
                 explain,
             )
-            .map(|(items, refresh)| {
+            .map(|(mut items, refresh)| {
+                items.iter_mut().for_each(compact_hit);
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
@@ -2370,7 +2381,8 @@ impl OrganonMcpServer {
                 req.limit.unwrap_or(10),
                 req.path_prefix.as_deref(),
             )
-            .map(|(items, refresh)| {
+            .map(|(mut items, refresh)| {
+                items.iter_mut().for_each(compact_hit);
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
@@ -2636,6 +2648,33 @@ fn build_explanation(
         text_preview: entry.text_preview.clone(),
         reasons,
     }
+}
+
+/// Shorten a hit for an agent: scores to 3 decimals (17-digit floats are
+/// noise an agent pays for on every later turn), and no vector preview in
+/// the explanation (the start of the indexed chunk, ~500 characters per hit,
+/// not the part that matched).
+fn compact_hit(hit: &mut SearchHit) {
+    hit.score = round3(hit.score);
+    if let Some(exp) = hit.explanation.as_mut() {
+        for value in [
+            &mut exp.vector_score,
+            &mut exp.vector_contribution,
+            &mut exp.fts_rank,
+            &mut exp.fts_score,
+            &mut exp.fts_contribution,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = round3(*value);
+        }
+        exp.text_preview = None;
+    }
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
 }
 
 fn build_find_filter(
@@ -3555,6 +3594,48 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, strong, "{hits:?}");
         assert!(hits[0].score > hits[1].score, "{hits:?}");
+    }
+
+    #[test]
+    fn compact_hit_rounds_scores_and_drops_the_preview() {
+        let mut hit = SearchHit {
+            path: "a.rs".into(),
+            score: 0.387_309_012_847_346_77,
+            source: "hybrid".into(),
+            explanation: Some(SearchExplanation {
+                fts_rank: Some(-14.980_024_120_828_457),
+                text_preview: Some("x".repeat(500)),
+                ..Default::default()
+            }),
+            changed_since_indexed: false,
+        };
+        compact_hit(&mut hit);
+        assert_eq!(hit.score, 0.387);
+        let exp = hit.explanation.unwrap();
+        assert_eq!(exp.fts_rank, Some(-14.98));
+        assert_eq!(exp.text_preview, None);
+        // Empty match lists and a false path match are left out.
+        let json = serde_json::to_value(&exp).unwrap();
+        assert!(json.get("matched_terms").is_none() && json.get("path_match").is_none());
+    }
+
+    #[test]
+    fn saved_search_queries_return_compact_hits() {
+        let (svc, graph, _file) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("graph.rs").to_string_lossy().into_owned();
+        std::fs::write(&path, "entity graph sqlite search").unwrap();
+        graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+        graph
+            .update_fts(&path, "graph.rs", "entity graph sqlite search")
+            .unwrap();
+
+        let spec = serde_json::json!({"kind": "search", "query": "graph sqlite", "mode": "fts"});
+        let out = svc.run_query_spec(&spec).unwrap();
+        assert_eq!(out.total, 1);
+        let score = out.items[0]["score"].as_f64().unwrap();
+        assert_eq!(score, (score * 1000.0).round() / 1000.0, "{score}");
     }
 
     #[test]

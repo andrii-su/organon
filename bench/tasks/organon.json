@@ -91,8 +91,6 @@
    "baseline": ["grep -rln -i 'risk' crates --include=*.rs"],
    "expect": ["reasons"],
    "max_chars": 4000,
-   "max_ms": 5000,
-   "xfail": "explanations carry 500-char previews and 19-digit scores (ask D)",
-   "xfail_checks": ["chars"]}
+   "max_ms": 5000}
  ]
 }
