@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::state::{State, Tracked};
 use super::{is_safe_relative_path, Change, ChangeSource, RemoteObject, SourceError};
+use crate::ignore::SYNC_TEMP_SUFFIX;
 
 /// Retry policy for rate-limited calls.
 pub struct SyncOptions {
@@ -337,7 +338,8 @@ fn ensure_parent(path: &Path) -> Result<()> {
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.organon-sync"));
+    // Ignored by the watcher and scanner (see `SYNC_TEMP_SUFFIX`).
+    let tmp = path.with_file_name(format!(".{name}{SYNC_TEMP_SUFFIX}"));
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())

@@ -30,8 +30,15 @@ pub const BUILT_IN_SEGMENTS: &[&str] = &[
     ".nuxt",
 ];
 
+/// Suffix of the temporary files a source sync writes before renaming them
+/// into place. They are never indexed: if the watcher saw one, the rename
+/// onto the real file would replace that file's entity (id and history).
+pub const SYNC_TEMP_SUFFIX: &str = ".organon-sync";
+
 fn is_builtin_ignored(segment: &str) -> bool {
-    BUILT_IN_SEGMENTS.contains(&segment) || segment.ends_with(".egg-info")
+    BUILT_IN_SEGMENTS.contains(&segment)
+        || segment.ends_with(".egg-info")
+        || segment.ends_with(SYNC_TEMP_SUFFIX)
 }
 
 pub struct IgnoreSet {
@@ -115,6 +122,14 @@ pub fn is_ignored_default(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_temp_files_are_ignored() {
+        let rules = IgnoreSet::load(Path::new("/tmp/work"), &[]);
+        assert!(rules.is_ignored(Path::new("/tmp/work/notes/.plan.md.organon-sync")));
+        assert!(!rules.is_ignored(Path::new("/tmp/work/notes/plan.md")));
+        assert!(!rules.is_ignored(Path::new("/tmp/work/notes/plan.md.conflict-1700000000")));
+    }
 
     #[test]
     fn ignores_swift_build_and_python_package_metadata() {
