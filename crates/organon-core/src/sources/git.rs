@@ -137,14 +137,17 @@ impl GitSource {
 
     /// Fill in revision, author and time of each upserted or renamed object.
     fn attribute(&self, changes: &mut [Change], range: &str) -> Result<(), SourceError> {
-        if changes.iter().all(|c| matches!(c, Change::Delete { .. })) {
+        if changes
+            .iter()
+            .all(|c| matches!(c, Change::Delete { .. } | Change::DeleteTree { .. }))
+        {
             return Ok(());
         }
         let commits = self.last_commits(range)?;
         for change in changes {
             let object = match change {
                 Change::Upsert(object) | Change::Rename { object, .. } => object,
-                Change::Delete { .. } => continue,
+                Change::Delete { .. } | Change::DeleteTree { .. } => continue,
             };
             if let Some((id, author, at)) = commits.get(&object.path) {
                 object.revision = Some(id.clone());
@@ -335,7 +338,7 @@ fn parse_raw_diff(out: &[u8]) -> Vec<Change> {
         }
     }
     changes.sort_by_key(|c| match c {
-        Change::Delete { .. } => 0,
+        Change::Delete { .. } | Change::DeleteTree { .. } => 0,
         Change::Rename { .. } => 1,
         Change::Upsert(_) => 2,
     });

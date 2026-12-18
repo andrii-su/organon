@@ -102,6 +102,13 @@ prefix = "reports/"          # optional
 region = "eu-central-1"      # default us-east-1; "auto" for Cloudflare R2
 access_key_env = "ORGANON_S3_KEY_ID"
 secret_key_env = "ORGANON_S3_SECRET"
+
+[[sources]]
+name = "dropbox"
+kind = "dropbox"
+path = "/Notes"              # default: the whole Dropbox
+token_file = "/run/secrets/dropbox-token"   # re-read on every request
+# token_env = "ORGANON_DROPBOX_TOKEN"       # or a fixed token
 ```
 
 ```bash
@@ -111,7 +118,16 @@ organon source status          # how the last sync of each source ended
 organon watch ~/.organon/sources/notes/files   # index a mirror like any directory
 ```
 
-WebDAV and S3 sources need `curl` on `PATH`; S3 needs a curl with
+**OAuth tokens (Dropbox; Drive and OneDrive next).** Organon runs no OAuth
+flow and stores no refresh token. `token_file` names a file holding the
+access token, or OAuth token JSON with an `access_token` field (the format
+`rclone config` writes); something else keeps it fresh, such as a cron job
+or a Kubernetes secret. The file is re-read before every request, and once
+more when the provider rejects the token as expired. `token_env` reads a
+fixed token once; Dropbox access tokens expire after a few hours, so it
+suits short runs only.
+
+WebDAV, S3 and Dropbox sources need `curl` on `PATH`; S3 needs a curl with
 `--aws-sigv4` (tested with 7.88; an older curl fails with an unknown-option
 error rather than sending the keys unsigned). A sync that fails for one source
 still syncs the others and exits non-zero.
@@ -166,7 +182,7 @@ and retried on the next tick.
 | WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | `WebDavSource` (snapshot walk) |
 | S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | `S3Source` (snapshot listing, SigV4 via curl) |
 | Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
-| Dropbox | `list_folder` + `list_folder/continue`, `longpoll` for push | cursor | `rev` / `content_hash` | path (`id:` for stable id) | plan |
+| Dropbox | `list_folder` (recursive) + `list_folder/continue`, `longpoll` for push | cursor | `rev` | `path_lower` | `DropboxSource` (deltas via cursor) |
 | OneDrive / SharePoint | Graph `delta` | `@odata.deltaLink` | `cTag` / `eTag` | item id | plan |
 | Network shares (SMB, NFS) | mounted: the normal watcher; inotify may miss remote writes, so rely on `[watch].reconcile_interval_secs` | — | mtime + size | path | works today via mount |
 
@@ -231,6 +247,21 @@ Notes per provider, from their docs:
   false; an expired cursor returns 409 `reset`. `get_latest_cursor` starts
   without a full listing; `list_folder/longpoll` waits for changes.
   ([detecting changes](https://docs.dropboxapi.com/dropbox-api/docs/detecting-changes))
+  `DropboxSource` lists the folder recursively once, then follows the cursor
+  (only changes). Keys are `path_lower`: a deleted entry does not say
+  whether it was a file or a folder, so it removes that key and every key
+  below it (`Change::DeleteTree`); a rename arrives as a delete and a new
+  file and is downloaded again. Deletes are applied before the other
+  changes of a page. Files are fetched with `files/download` and path
+  `rev:<rev>`, so the bytes match the listed version. A revision gone since
+  the listing falls back to the current file at its path (a later page
+  lists its new revision); a file deleted meanwhile is dropped and listed
+  under `skipped` (`SourceError::Gone`), so a delta never fails on it
+  forever. 409 `reset`, and a 409 `path` error on `continue` (the mirrored
+  folder was deleted or moved), take a full listing; 401, 403 and 429 map
+  to auth and rate-limit errors. Paths are lowercased per character, as
+  Dropbox does, and the `Dropbox-API-Arg` header escapes non-ASCII. Not checked against
+  the real API yet (no account here); the tests use a fake transport.
 - **OneDrive / SharePoint.** Follow `@odata.nextLink` to the final
   `@odata.deltaLink`; deleted items carry a `deleted` facet; a stale token
   returns 410. Items may repeat (the last one wins) and paths may be missing,
@@ -249,9 +280,10 @@ Notes per provider, from their docs:
    `organon watch` syncs sources with `sync_interval_secs` (done).
 5. Change history from sources: the remote author and commit/revision of
    each synced version, matched to history events by content hash (done for
-   git; WebDAV and S3 report no author).
-6. S3-compatible adapter (done). Drive, Dropbox and OneDrive adapters behind
-   the same trait, each with a fake HTTP server in tests and no real keys.
+   git; WebDAV and S3 report no author; Dropbox next, with `rev`).
+6. S3-compatible adapter (done). Dropbox adapter and the token file shared
+   by OAuth sources (done). Drive and OneDrive next; OneDrive's delta omits
+   item paths, so it must keep a folder map between syncs.
 
 Open question for the owner: should agent writes to a mirror ever be pushed
 back to the source? This design is read-only (the source wins) because a

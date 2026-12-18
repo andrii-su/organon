@@ -320,6 +320,12 @@ impl SyncEngine {
                 self.delete(key, report)?;
                 Ok(Applied::Done)
             }
+            Change::DeleteTree { key } => {
+                for key in self.state.keys_under(key)? {
+                    self.delete(&key, report)?;
+                }
+                Ok(Applied::Done)
+            }
         }
     }
 
@@ -418,8 +424,24 @@ impl SyncEngine {
 
         // Fetch before touching the local file: a failed fetch then leaves
         // no conflict copy behind, and the next sync does not make another.
-        let bytes = with_retry(opts, || source.fetch(object))
-            .map_err(|e| anyhow::Error::new(e).context(format!("fetching {}", object.path)))?;
+        let bytes = match with_retry(opts, || source.fetch(object)) {
+            Ok(bytes) => bytes,
+            // Deleted after it was listed: drop it rather than fail the sync
+            // (a delta would otherwise fail on this page every time).
+            Err(SourceError::Gone) => {
+                report.skipped.push(format!(
+                    "{}: deleted before it could be downloaded",
+                    object.path
+                ));
+                if known.is_some() {
+                    self.delete(retire.unwrap_or(&object.key), report)?;
+                }
+                return Ok(Applied::Done);
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("fetching {}", object.path)))
+            }
+        };
         let new_hash = hex::encode(Sha256::digest(&bytes));
         // A local file that already holds the new content is no conflict.
         if on_disk.as_deref() != Some(new_hash.as_str()) {
@@ -542,7 +564,7 @@ enum Applied {
 fn change_path(change: &Change) -> &str {
     match change {
         Change::Upsert(object) | Change::Rename { object, .. } => &object.path,
-        Change::Delete { key } => key,
+        Change::Delete { key } | Change::DeleteTree { key } => key,
     }
 }
 
@@ -1040,6 +1062,35 @@ mod tests {
             assert_eq!(r.unchanged, 1);
         }
         assert_eq!(fx.engine.state.revisions("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_tree_removes_the_key_and_keys_below_it_only() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let objects: Vec<_> = ["a", "a/b", "a/c/d", "ab/e"]
+            .iter()
+            .map(|k| {
+                let mut o = src.blob(k, "v1", k);
+                o.path = format!("{k}.txt");
+                Change::Upsert(o)
+            })
+            .collect();
+        src.page(objects, "c1", false, true);
+        assert_eq!(fx.sync(&mut src).created, 4);
+        src.page(
+            vec![Change::DeleteTree { key: "a".into() }],
+            "c2",
+            false,
+            false,
+        );
+        let r = fx.sync(&mut src);
+        assert_eq!(r.deleted, 3, "{r:?}");
+        assert_eq!(
+            fx.read("ab/e.txt").as_deref(),
+            Some("ab/e"),
+            "a sibling prefix stays"
+        );
     }
 
     #[test]
