@@ -13,7 +13,8 @@ Usage:
         "expect": ["src/itsdangerous/timed.py"],
         "max_chars": 1600, "max_ms": 2000,
         "match": "item_paths",
-        "xfail": "optional: why this task is known to fail"}]}
+        "xfail": "optional: why this task is known to fail",
+        "xfail_checks": ["recall"]}]}
 
 For each task the organon calls run in one MCP session (as an agent would:
 warm-up round first, then the median of `--repeat` rounds) and the baseline
@@ -37,8 +38,11 @@ Checks (exit 1 unless --no-check): organon recall must be complete, and
 organon characters and time must stay within the task's `max_chars` and
 `max_ms`. These are regression thresholds, not claims that organon beats the
 baseline on every task; the table shows both side by side. A task with
-`xfail` (a known bug, with the PR that fixes it) is reported but does not
-fail the run; once it passes, the run fails until the `xfail` is removed.
+`xfail` (a known bug, with the PR that fixes it) lists in `xfail_checks` the
+checks it is known to fail (`errors`, `recall`, `chars`, `time`). Those are
+reported as `known` and do not fail the run; a failure of any other check is a
+`REGRESSION` and does, and once the task passes, the run fails until the
+`xfail` is removed.
 """
 
 from __future__ import annotations
@@ -54,6 +58,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
+
+#: Kinds of check, the first word of each failure message from `check`.
+CHECKS = ("errors", "recall", "chars", "time")
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -84,20 +91,33 @@ class Result:
     baseline: Measure
     failures: list[str]
     xfail: str | None = None
+    #: Checks the `xfail` task is known to fail (see `CHECKS`).
+    xfail_checks: list[str] = field(default_factory=list)
+
+    @property
+    def regressions(self) -> list[str]:
+        """Failures not covered by the task's xfail: all of them without one."""
+        if self.xfail is None:
+            return self.failures
+        return [f for f in self.failures if f.split()[0].rstrip(":") not in self.xfail_checks]
 
     @property
     def status(self) -> str:
-        """`ok`, `FAIL: ...`, `known: ...` (xfail) or `XPASS: ...`."""
+        """`ok`, `FAIL: ...`, `known: ...`, `REGRESSION: ...` (an xfail task
+        failing another check) or `XPASS: ...`."""
         if self.xfail is None:
             return "ok" if not self.failures else "FAIL: " + "; ".join(self.failures)
+        if self.regressions:
+            return f"REGRESSION: {'; '.join(self.regressions)} (known: {self.xfail})"
         if self.failures:
             return f"known: {self.xfail} ({'; '.join(self.failures)})"
         return f"XPASS: passes now, remove its xfail ({self.xfail})"
 
     @property
     def failed(self) -> bool:
-        """Whether this task fails the run (a failure, or an unexpected pass)."""
-        return bool(self.failures) != (self.xfail is not None)
+        """Whether this task fails the run: a failure outside its xfail, or an
+        xfail task that passes."""
+        return bool(self.regressions) or (self.xfail is not None and not self.failures)
 
 
 def found(item: str, text: str) -> bool:
@@ -125,7 +145,7 @@ def check(task: dict, organon: Measure) -> list[str]:
     if "max_chars" in task and organon.chars > task["max_chars"]:
         failures.append(f"chars {organon.chars} > {task['max_chars']}")
     if "max_ms" in task and organon.ms > task["max_ms"]:
-        failures.append(f"{organon.ms:.0f} ms > {task['max_ms']} ms")
+        failures.append(f"time {organon.ms:.0f} ms > {task['max_ms']} ms")
     return failures
 
 
@@ -325,6 +345,7 @@ def main() -> int:
                     baseline,
                     check(task, organon),
                     task.get("xfail"),
+                    task.get("xfail_checks", []),
                 )
             )
     finally:
