@@ -47,8 +47,9 @@ Running log for multi-session work. Read this and `git log` first when resuming.
    the benchmark re-run waits on it.
 4. #292: `prepare_edit` gains an `elsewhere` section; read-only git calls
    with a time budget, no other PR depends on it.
-5. #303: a new weekly CI workflow (rclone S3/WebDAV); touches no product
-   code.
+5. This PR (docs only).
+
+Merged since the list was made: #303 (weekly rclone S3/WebDAV CI job).
 
 ### Not started (next, one PR at a time within the cap)
 
