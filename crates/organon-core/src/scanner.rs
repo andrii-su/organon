@@ -9,11 +9,14 @@ use walkdir::WalkDir;
 
 use crate::config::LifecycleConfig;
 use crate::entity::Entity;
-use crate::graph::Graph;
+use crate::graph::{snapshot_text, Graph};
 use crate::ignore::{is_ignored_default, IgnoreSet};
 use crate::LockRecover;
 
 pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024; // 100 MB
+
+/// Files written per transaction during a scan.
+const WRITE_BATCH: usize = 256;
 
 pub struct ScanStats {
     pub total: usize,
@@ -44,42 +47,78 @@ pub fn scan(
     let total = paths.len();
     info!("found {total} files, indexing...");
 
-    let indexed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let skipped = std::sync::atomic::AtomicUsize::new(0);
+    let mut indexed = 0;
+    let mut errors = 0;
 
-    paths.par_iter().for_each(|path| {
-        let path_str = path.to_string_lossy();
+    // Files are read and hashed in parallel; one writer stores them in
+    // batches, one transaction each, holding the graph lock per batch only.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Result<(Entity, Option<String>)>)>(
+        WRITE_BATCH * 4,
+    );
+    std::thread::scope(|scope| {
+        let skipped = &skipped;
+        let paths = &paths;
+        scope.spawn(move || {
+            paths.par_iter().for_each_with(tx, |tx, path| {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.len() > MAX_FILE_SIZE {
+                        skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                }
+                let path_str = path.to_string_lossy().to_string();
+                let file =
+                    Entity::from_path_with_options(&path_str, use_git_timestamps).map(|entity| {
+                        let text = snapshot_text(&entity);
+                        (entity, text)
+                    });
+                let _ = tx.send((path_str, file));
+            });
+        });
 
-        if let Ok(meta) = std::fs::metadata(path) {
-            if meta.len() > MAX_FILE_SIZE {
-                skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut batch = Vec::with_capacity(WRITE_BATCH);
+        let mut flush = |batch: &mut Vec<(Entity, Option<String>)>, errors: &mut usize| {
+            if batch.is_empty() {
                 return;
             }
-        }
-
-        match Entity::from_path_with_options(&path_str, use_git_timestamps) {
-            Ok(entity) => match graph.lock_recover().upsert_scanned(&entity) {
-                Ok(_) => {
-                    indexed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match graph.lock_recover().upsert_scanned_batch(batch) {
+                Ok(failed) => {
+                    for (path, e) in &failed {
+                        warn!("upsert error {path}: {e:?}");
+                    }
+                    *errors += failed.len();
+                    indexed += batch.len() - failed.len();
                 }
                 Err(e) => {
-                    warn!("upsert error {path_str}: {e:?}");
-                    errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    warn!("upsert error for {} files: {e:?}", batch.len());
+                    *errors += batch.len();
                 }
-            },
-            Err(e) => {
-                warn!("entity error {path_str}: {e:?}");
-                errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            batch.clear();
+        };
+        for (path_str, file) in rx {
+            match file {
+                Ok(file) => {
+                    batch.push(file);
+                    if batch.len() >= WRITE_BATCH {
+                        flush(&mut batch, &mut errors);
+                    }
+                }
+                Err(e) => {
+                    warn!("entity error {path_str}: {e:?}");
+                    errors += 1;
+                }
             }
         }
+        flush(&mut batch, &mut errors);
     });
 
     let stats = ScanStats {
         total,
-        indexed: indexed.load(std::sync::atomic::Ordering::Relaxed),
-        skipped: skipped.load(std::sync::atomic::Ordering::Relaxed),
-        errors: errors.load(std::sync::atomic::Ordering::Relaxed),
+        indexed,
+        skipped: skipped.into_inner(),
+        errors,
     };
 
     info!(

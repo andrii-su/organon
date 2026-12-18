@@ -444,14 +444,39 @@ impl Graph {
     // ── entities CRUD ─────────────────────────────────────────────────────────
 
     pub fn upsert(&self, entity: &Entity) -> Result<()> {
-        self.upsert_with_origin(entity, false)
+        self.upsert_with_origin(entity, false, &|| capture_text(entity))
     }
 
     pub fn upsert_scanned(&self, entity: &Entity) -> Result<()> {
-        self.upsert_with_origin(entity, true)
+        self.upsert_with_origin(entity, true, &|| capture_text(entity))
     }
 
-    fn upsert_with_origin(&self, entity: &Entity, scanned: bool) -> Result<()> {
+    /// [`Self::upsert_scanned`] for many files in one transaction: one commit
+    /// instead of several per file. Each file comes with its
+    /// [`snapshot_text`], read beforehand so no file is read under the graph
+    /// lock. A file that fails is reported and the rest are still written.
+    pub fn upsert_scanned_batch(
+        &self,
+        files: &[(Entity, Option<String>)],
+    ) -> Result<Vec<(String, anyhow::Error)>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut failed = Vec::new();
+        for (entity, text) in files {
+            if let Err(e) = self.upsert_with_origin(entity, true, &|| text.clone()) {
+                failed.push((entity.path.clone(), e));
+            }
+        }
+        tx.commit()?;
+        Ok(failed)
+    }
+
+    /// `text` gives the file's snapshot text when a history entry needs it.
+    fn upsert_with_origin(
+        &self,
+        entity: &Entity,
+        scanned: bool,
+        text: &dyn Fn() -> Option<String>,
+    ) -> Result<()> {
         debug!("upsert: {} [{}]", entity.path, entity.lifecycle.as_str());
 
         // Read prior state to derive history events (one indexed read per upsert).
@@ -508,7 +533,7 @@ impl Graph {
                     archived: false,
                     recorded_at: now,
                 })?;
-                self.store_snapshot(&entity.id, entity, capture_text(entity))?;
+                self.store_snapshot(&entity.id, entity, text())?;
             }
             Some(prev) => {
                 let lifecycle_changed = prev.lifecycle.as_str() != entity.lifecycle.as_str();
@@ -534,7 +559,7 @@ impl Graph {
                     })?;
                 }
                 if hash_changed {
-                    self.record_content_change(&prev.id, entity, now, scanned)?;
+                    self.record_content_change(&prev.id, entity, now, scanned, text())?;
                 } else if scanned {
                     let has_snapshot: bool = self.conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM file_snapshots WHERE entity_id = ?1)",
@@ -542,7 +567,7 @@ impl Graph {
                         |row| row.get(0),
                     )?;
                     if !has_snapshot {
-                        self.store_snapshot(&prev.id, entity, capture_text(entity))?;
+                        self.store_snapshot(&prev.id, entity, text())?;
                     }
                 }
             }
@@ -578,6 +603,7 @@ impl Graph {
         entity: &Entity,
         now: i64,
         scanned: bool,
+        current: Option<String>,
     ) -> Result<()> {
         let previous: Option<String> = self
             .conn
@@ -587,7 +613,6 @@ impl Graph {
                 |row| row.get(0),
             )
             .optional()?;
-        let current = capture_text(entity);
         let recent: Option<(i64, i64, Option<String>, bool)> = self
             .conn
             .query_row(
@@ -1446,6 +1471,13 @@ fn contains_route_fragment(text: &str, fragment: &str, exact: bool) -> bool {
         });
         left_boundary && right_boundary
     })
+}
+
+/// The text kept as a file's snapshot for line-level history: `None` for
+/// large, binary, sensitive or unreadable files, or when the file no longer
+/// matches the entity's hash.
+pub fn snapshot_text(entity: &Entity) -> Option<String> {
+    capture_text(entity)
 }
 
 fn capture_text(entity: &Entity) -> Option<String> {
