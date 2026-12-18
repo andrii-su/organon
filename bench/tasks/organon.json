@@ -47,7 +47,8 @@
    "expect": ["re:\\d+:\\s*pub\\(crate\\) fn impact_risk_level", "re:\\d+:\\s*let risk_level = match total"],
    "max_chars": 3000,
    "max_ms": 1500,
-   "xfail": "search_files returns paths only (ask A)"},
+   "xfail": "search_files returns paths only (ask A)",
+   "xfail_checks": ["recall"]},
   {"id": "T2",
    "question": "Which non-test modules depend on ai/common/sensitive.py?",
    "organon": [{"name": "get_impact", "arguments": {"path": "ai/common/sensitive.py", "limit": 20}}],
@@ -63,7 +64,8 @@
    "expect": ["\"-m\", \"ai.bridge\"", "def search_fresh("],
    "max_chars": 12000,
    "max_ms": 2500,
-   "xfail": "no symbol lookup tool yet (ask B)"},
+   "xfail": "no symbol lookup tool yet (ask B)",
+   "xfail_checks": ["errors", "recall"]},
   {"id": "T4",
    "question": "Where are sensitive patterns like *.pem defined (Python, Rust, shared fixture)?",
    "organon": [{"name": "search_files", "arguments": {"query": "pem", "mode": "fts", "limit": 10}}],
@@ -72,7 +74,8 @@
    "expect": ["ai/common/sensitive.py", "crates/organon-core/src/sensitive.rs", "tests/fixtures/sensitive_cases.txt", "re:\\d+:\\s*\"\\*\\.pem\","],
    "max_chars": 3000,
    "max_ms": 1500,
-   "xfail": "search_files returns paths only (ask A)"},
+   "xfail": "search_files returns paths only (ask A)",
+   "xfail_checks": ["recall"]},
   {"id": "C",
    "question": "Read the MCP get_impact function",
    "organon": [{"name": "get_file_content", "arguments": {"path": "crates/organon-mcp/src/lib.rs", "symbol": "get_impact"}}],
@@ -80,7 +83,8 @@
    "expect": ["let risk_level = match total"],
    "max_chars": 6000,
    "max_ms": 1500,
-   "xfail": "get_file_content has no symbol argument and a 20k-char default (ask C)"},
+   "xfail": "get_file_content has no symbol argument and a 20k-char default (ask C)",
+   "xfail_checks": ["recall", "chars"]},
   {"id": "D",
    "question": "Hybrid search with explain",
    "organon": [{"name": "search_files", "arguments": {"query": "impact risk level", "mode": "hybrid", "limit": 10, "explain": true}}],
@@ -88,6 +92,7 @@
    "expect": ["reasons"],
    "max_chars": 4000,
    "max_ms": 5000,
-   "xfail": "explanations carry 500-char previews and 19-digit scores (ask D)"}
+   "xfail": "explanations carry 500-char previews and 19-digit scores (ask D)",
+   "xfail_checks": ["chars"]}
  ]
 }

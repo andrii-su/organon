@@ -175,9 +175,11 @@ With `CARGO_TARGET_DIR` outside the repository, also set
   matching lines, symbol bodies), unescaped.
 - `.organonignore` leaves `bench/tasks/` out of the index: the tasks quote
   their own queries and answers, and ranked second for them.
-- A known bug is marked `xfail` with the PR that fixes it: it is reported but
-  does not fail the run, and the run fails once it passes, so the marker is
-  removed with the fix.
+- A known bug is marked `xfail` with the PR that fixes it, and
+  `xfail_checks` names the checks it fails (`errors`, `recall`, `chars`,
+  `time`). Those are reported as `known` and do not fail the run; any other
+  failing check is a `REGRESSION` and does. The run also fails once the task
+  passes, so the marker is removed with the fix.
 - CI: `.github/workflows/agent-bench.yml` runs both suites on PRs that touch
   `ai/`, `crates/` or the benchmark, and weekly; the tables go to the job
   summary. The thresholds are regression limits (about 1.5× the measured
