@@ -1,9 +1,8 @@
 # Changelog
 
 Changes that MCP clients and scripts can see: fields added, dropped or
-changed in tool answers, CLI output, config. Every merge to `main` is
-released (`vX.Y.Z` tags), so entries name the pull request; the release that
-first contains it is the next tag after its merge.
+changed in tool answers, CLI output, config. Entries name the pull request;
+the first release (`vX.Y.Z` tag) after its merge contains it.
 
 ## search_files: smaller explanations (#294)
 
