@@ -9,6 +9,24 @@ Notes for agents working on this repo. Keep them short and current.
   Use Python 3.11 locally (as CI does); the Docker image runs 3.14. Python 3.15
   is blocked until onnxruntime ships cp315 wheels (dependabot ignores it).
   Check new Pythons with `uv sync --locked --no-dev --python 3.X --no-build`.
+  Set `UV_PYTHON=3.11` (and a venv outside the repo) in every shell: a bare
+  `uv run` creates `.venv` in the worktree with the newest Python.
+- Paseo pod without a C compiler: `rusqlite` (bundled SQLite) needs one. Use
+  zig from PyPI (`uv pip install ziglang` into a venv under `/workspace`) and
+  wrapper scripts `cc`/`c++`/`ar` that run `zig cc -target
+  x86_64-linux-gnu.2.36` and drop `--target=*`; set `CC`, `CXX`, `AR` and
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` to them. A cold `cargo build
+  --tests -j2` takes about 8 minutes. Also set `CARGO_INCREMENTAL=0` and
+  `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`: with debuginfo the target dir fills the
+  10 GB volume and the linker aborts (leaving core dumps in the worktree).
+- `ci.yml` runs only on PRs to `main`: stacked PRs get only the repo-policy
+  checks until their base merges, so run the Rust checks locally for them.
+- With `CARGO_TARGET_DIR` outside the repo, set `ORGANON_PYTHON_PROJECT=<repo>`
+  for `cargo test`; `tests/python_root.rs` still fails there because it needs
+  the binary inside the repo (CI covers it).
+- Agent cost and latency per MCP call: `tools/mcp_cost.py <binary> <scope>
+  <calls.json>`. Baseline and use cases: `docs/agent-use-cases.md`. Progress
+  log: `docs/progress.md`.
 - Branch names and PR titles are checked by `.github/workflows/repo-policy.yml`:
   `<type>/<slug>` branches and Conventional Commit titles (`type(scope): subject`).
 
@@ -39,8 +57,18 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Query-time refresh (`ai/freshness.py`) has a file budget and a time budget.
   Tests that check one budget must lift the other, or they fail on slow runners.
+- `delete_branch_on_merge` is off: after a stack's base PR merges, change
+  the next PR's base to `main` by hand (`gh pr edit N --base main`).
 - Every merge to `main` is released automatically: the `release-merge` job in
   `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
   security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
   Checkouts use `persist-credentials: false`, so any `git push` in a job must
   authenticate on its own (see the tag push in `release_merge.sh`).
+- SQLite FTS5: `bm25()` is negative (more negative = better match), and bare
+  words in a `MATCH` query cannot contain `.`, `/` or `-` (`graph.rs` is a
+  syntax error). Build queries with quoted phrases (`fts_any_term_query` in
+  `graph.rs`) and map ranks with `fts_relevance`.
+- Checking a source adapter against a real server: `rclone serve s3` and
+  `rclone serve webdav` (one static binary from downloads.rclone.org; MinIO
+  no longer ships binaries). Pass `--dir-cache-time 0s`, or listings are
+  cached for 5 minutes. Steps in docs/sources.md (S3 notes).
