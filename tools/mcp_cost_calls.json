@@ -1,0 +1,13 @@
+[
+ {"name":"get_entity","arguments":{"path":"{scope}/crates/organon-core/src/graph.rs"}},
+ {"name":"get_impact","arguments":{"path":"{scope}/crates/organon-core/src/graph.rs"}},
+ {"name":"get_graph","arguments":{"path":"{scope}/crates/organon-core/src/graph.rs"}},
+ {"name":"get_history","arguments":{"path":"{scope}/crates/organon-core/src/graph.rs"}},
+ {"name":"get_file_content","arguments":{"path":"{scope}/crates/organon-core/src/graph.rs"}},
+ {"name":"get_file_content","arguments":{"path":"{scope}/ai/freshness.py"}},
+ {"name":"build_context","arguments":{"query":"fts search ranking"}},
+ {"name":"build_context","arguments":{"path":"{scope}/ai/freshness.py"}},
+ {"name":"search_files","arguments":{"query":"fts search ranking","mode":"fts"}},
+ {"name":"search_files","arguments":{"query":"fts search ranking","mode":"hybrid"}},
+ {"name":"graph_stats","arguments":{}}
+]
