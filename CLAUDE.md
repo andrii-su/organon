@@ -34,6 +34,9 @@ Notes for agents working on this repo. Keep them short and current.
 - Branch names and PR titles are checked by `.github/workflows/repo-policy.yml`:
   `<type>/<slug>` branches and Conventional Commit titles (`type(scope): subject`).
 
+- Record changes clients can see (MCP answer fields, CLI output, config) in
+  `CHANGELOG.md`, by PR, in the same PR.
+
 ## CI and supply chain
 
 - The repo is scored by Plumber Radar (getplumber.io/radar). Radar uses its own

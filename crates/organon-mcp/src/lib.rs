@@ -1247,7 +1247,11 @@ impl McpService {
         let sq = store
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("no saved query named '{name}'"))?;
+        self.run_query_spec(sq)
+    }
 
+    /// Run one saved query (`kind`, `query`, `mode`, filters, `limit`).
+    fn run_query_spec(&self, sq: &serde_json::Value) -> Result<RunSavedQueryResponse> {
         let kind = sq["kind"].as_str().unwrap_or("find");
         let limit = sq
             .get("limit")
@@ -1299,7 +1303,10 @@ impl McpService {
                 let items: Vec<serde_json::Value> = self
                     .search_files(&query_str, limit, None, mode, &filter, false)?
                     .into_iter()
-                    .filter_map(|h| serde_json::to_value(h).ok())
+                    .filter_map(|mut h| {
+                        compact_hit(&mut h);
+                        serde_json::to_value(h).ok()
+                    })
                     .collect();
                 let total = items.len();
                 Ok(RunSavedQueryResponse {
@@ -3610,6 +3617,25 @@ mod tests {
         // Empty match lists and a false path match are left out.
         let json = serde_json::to_value(&exp).unwrap();
         assert!(json.get("matched_terms").is_none() && json.get("path_match").is_none());
+    }
+
+    #[test]
+    fn saved_search_queries_return_compact_hits() {
+        let (svc, graph, _file) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("graph.rs").to_string_lossy().into_owned();
+        std::fs::write(&path, "entity graph sqlite search").unwrap();
+        graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+        graph
+            .update_fts(&path, "graph.rs", "entity graph sqlite search")
+            .unwrap();
+
+        let spec = serde_json::json!({"kind": "search", "query": "graph sqlite", "mode": "fts"});
+        let out = svc.run_query_spec(&spec).unwrap();
+        assert_eq!(out.total, 1);
+        let score = out.items[0]["score"].as_f64().unwrap();
+        assert_eq!(score, (score * 1000.0).round() / 1000.0, "{score}");
     }
 
     #[test]
