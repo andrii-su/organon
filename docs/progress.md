@@ -26,7 +26,9 @@ Independent, each from `main`:
 - #263 chore(core): drop unused tokio, chrono, env_logger.
 - #264 perf(mcp): compact `build_context` relations and history (−30% bytes).
 - #266 perf(watch): skip the startup scan when reconcile succeeded.
-  10.5k files, warm start 20.3 s → 0.93 s (debug build).
+  10.5k files, warm start 20.3 s → 0.93 s (debug build). Its review-fix
+  commit hung CI's MCP smoke test, which waited for an `indexed` log line
+  that a skipped scan does not print; the test now accepts either line.
 - #267 feat(mcp): paginate `get_impact` (limit 50, offset, `has_more`).
 - #271 fix(ignore): files inside `.organonignore`d directories were still
   indexed by the scanner and watcher (found by the #266 review).
@@ -56,6 +58,8 @@ Independent, each from `main`:
 - #279 fix(duplicates): every empty file has the same hash, so
   `find_duplicates` grouped unrelated empty files (on this repo its only
   group was five empty `__init__.py`); empty files are now left out.
+- #280 ci: `timeout-minutes` on the CI jobs, so a hang fails in minutes
+  instead of holding a runner for up to 6 hours (the #266 hang ran 67 min).
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -141,7 +145,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 30 PRs (#250–#279): 12 independent of each other, the rest in two stacks
+- 31 PRs (#250–#280): 13 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
