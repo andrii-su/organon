@@ -736,10 +736,14 @@ impl McpService {
             bail!("give from_date or since");
         }
         let from = from_date.max(request.since);
-        if let (Some(from), Some(to)) = (from_date, to_exclusive) {
+        if let (Some(from), Some(to)) = (from, to_exclusive) {
             if to <= from {
-                bail!("to_date must be on or after from_date");
+                bail!("to_date must be on or after from_date and since");
             }
+        }
+        if request.cursor.is_some() && request.offset.unwrap_or(0) > 0 {
+            // A resent offset would skip rows on every cursor page.
+            bail!("use cursor or offset, not both");
         }
         if let Some(event) = request.event.as_deref() {
             if !["created", "modified", "renamed", "deleted", "lifecycle"].contains(&event) {
@@ -2840,6 +2844,20 @@ mod tests {
         );
         assert!(item.get("text_change").is_none() && item.get("observation_gap").is_none());
 
+        request.cursor = Some("300:4".into());
+        request.offset = Some(2);
+        assert!(
+            service.query_history_events(&request).is_err(),
+            "cursor and offset together"
+        );
+        request.offset = None;
+        request.since = Some(2_000_000_000); // 2033
+        request.to_date = Some("2026-11-30".into());
+        assert!(
+            service.query_history_events(&request).is_err(),
+            "to_date before since"
+        );
+        request.to_date = None;
         request.since = None;
         request.cursor = None;
         assert!(
