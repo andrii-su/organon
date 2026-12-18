@@ -230,7 +230,7 @@ fn s3_error_code(body: &[u8]) -> Option<String> {
 }
 
 /// `2024-03-01T12:30:05.000Z` → Unix seconds (UTC only, as S3 sends).
-fn parse_iso8601(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601(s: &str) -> Option<i64> {
     let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
     let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);

@@ -24,6 +24,13 @@
 //! region = "eu-central-1"
 //! access_key_env = "ORGANON_S3_KEY_ID"
 //! secret_key_env = "ORGANON_S3_SECRET"
+//!
+//! [[sources]]
+//! name = "dropbox"
+//! kind = "dropbox"
+//! path = "/Notes"                                  # default: the whole Dropbox
+//! token_file = "/run/secrets/dropbox-token"        # re-read on every request
+//! # token_env = "ORGANON_DROPBOX_TOKEN"            # or a fixed token
 //! ```
 
 use std::path::PathBuf;
@@ -31,10 +38,12 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::dropbox::DropboxSource;
 use super::engine::{SyncOptions, DEFAULT_MAX_DELETE_PERCENT};
 use super::git::GitSource;
 use super::http::CurlTransport;
 use super::s3::S3Source;
+use super::token::BearerToken;
 use super::webdav::WebDavSource;
 use super::ChangeSource;
 
@@ -96,6 +105,20 @@ pub enum SourceKind {
         access_key_env: String,
         secret_key_env: String,
     },
+    Dropbox {
+        /// Folder to mirror (`/Notes`); empty for the whole Dropbox.
+        #[serde(default)]
+        path: String,
+        /// Environment variable holding an access token (fixed for the
+        /// process; Dropbox tokens expire after hours, so prefer a file).
+        #[serde(default)]
+        token_env: Option<String>,
+        /// Absolute path of a file with the access token (or OAuth token
+        /// JSON with `access_token`), kept fresh by something else; re-read
+        /// on every request.
+        #[serde(default)]
+        token_file: Option<PathBuf>,
+    },
 }
 
 fn default_region() -> String {
@@ -112,6 +135,7 @@ impl SourceConfig {
             SourceKind::Git { .. } => "git",
             SourceKind::Webdav { .. } => "webdav",
             SourceKind::S3 { .. } => "s3",
+            SourceKind::Dropbox { .. } => "dropbox",
         }
     }
 
@@ -233,6 +257,33 @@ impl SourceConfig {
                     transport,
                 )?)
             }
+            SourceKind::Dropbox {
+                path,
+                token_env,
+                token_file,
+            } => {
+                let token = match (token_env, token_file) {
+                    (Some(var), None) => BearerToken::Fixed(
+                        env(var).filter(|v| !v.is_empty()).with_context(|| {
+                            format!(
+                                "source {}: environment variable {var} is not set",
+                                self.name
+                            )
+                        })?,
+                    ),
+                    (None, Some(file)) if file.is_absolute() => BearerToken::File(file.clone()),
+                    (None, Some(_)) => {
+                        bail!("source {}: token_file must be an absolute path", self.name)
+                    }
+                    _ => bail!("source {}: set one of token_env and token_file", self.name),
+                };
+                Box::new(DropboxSource::new(
+                    &self.name,
+                    path,
+                    token,
+                    CurlTransport::new(None),
+                ))
+            }
         })
     }
 }
@@ -323,6 +374,28 @@ secret_key_env = "SECRET"
         assert!(err.contains("SECRET is not set"), "{err}");
         let both = |k: &str| matches!(k, "KEY_ID" | "SECRET").then(|| "x".to_string());
         assert_eq!(s3.open(&both).unwrap().name(), "reports");
+    }
+
+    #[test]
+    fn dropbox_takes_one_token_source() {
+        let source = |extra: &str| -> SourceConfig {
+            let toml = format!("[[sources]]\nname = \"db\"\nkind = \"dropbox\"\n{extra}");
+            toml::from_str::<Doc>(&toml).unwrap().sources[0].clone()
+        };
+        let by_file = source("path = \"/Notes\"\ntoken_file = \"/run/token\"");
+        assert_eq!(by_file.kind_name(), "dropbox");
+        assert_eq!(by_file.open(&|_| None).unwrap().name(), "db");
+        let by_env = source("token_env = \"DB_TOKEN\"");
+        let err = by_env.open(&|_| None).err().unwrap().to_string();
+        assert!(err.contains("DB_TOKEN is not set"), "{err}");
+        assert!(by_env.open(&|_| Some("t".into())).is_ok());
+        for bad in [
+            "",
+            "token_file = \"rel/token\"",
+            "token_env = \"A\"\ntoken_file = \"/t\"",
+        ] {
+            assert!(source(bad).open(&|_| Some("t".into())).is_err(), "{bad}");
+        }
     }
 
     #[test]

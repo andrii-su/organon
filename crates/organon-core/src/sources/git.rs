@@ -232,7 +232,7 @@ fn parse_raw_diff(out: &[u8]) -> Vec<Change> {
         }
     }
     changes.sort_by_key(|c| match c {
-        Change::Delete { .. } => 0,
+        Change::Delete { .. } | Change::DeleteTree { .. } => 0,
         Change::Rename { .. } => 1,
         Change::Upsert(_) => 2,
     });
