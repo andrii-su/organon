@@ -35,8 +35,8 @@ from ai.freshness import file_hash, mark_no_text, no_text_map
 from ai.relations.extract import RELATIONS_VERSION, extract_relations
 from ai.relations.store import (
     delete_relations_from,
-    relations_version,
-    set_relations_version,
+    mark_relations_done,
+    relations_scopes_done,
     upsert_relations,
 )
 from ai.routes.fastapi import discover_routes, replace_route_index
@@ -393,25 +393,36 @@ def _backfill_relations(
 
     Relations are otherwise extracted only for files being (re)indexed, so an
     index built by an older extractor would keep its old edges until each file
-    changes. A scoped run refreshes its scope but leaves the version unchanged,
-    so the next full run still covers the rest.
+    changes. Done scopes are recorded per path prefix ("" for a full run), so
+    a scoped watch indexer backfills its roots once, not on every cycle.
     """
+    scopes = prefixes or [""]
     try:
-        if relations_version(db_path=db_path) >= RELATIONS_VERSION:
-            return
+        finished = relations_scopes_done(RELATIONS_VERSION, db_path=db_path)
     except Exception as e:
         logger.debug("relations version check failed: %s", e)
+        return
+    pending = [
+        scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)
+    ]
+    if not pending:
         return
     count = 0
     for entity in entities:
         path = entity["path"]
-        if path in done or is_ignored(path) or is_sensitive(path):
+        if path in done or not _path_in_scope(path, [p for p in pending if p]):
+            continue
+        if is_ignored(path) or is_sensitive(path):
             continue
         _refresh_relations(path, db_path)
         count += 1
-    if not prefixes:
-        set_relations_version(RELATIONS_VERSION, db_path=db_path)
+    mark_relations_done(pending, RELATIONS_VERSION, db_path=db_path)
     logger.info("relations re-extracted for %d unchanged file(s)", count)
+
+
+def _scope_covers(outer: str, inner: str) -> bool:
+    """A backfill of ``outer`` covered every file under ``inner``."""
+    return outer == "" or inner == outer or inner.startswith(f"{outer}/")
 
 
 def _readable_file(path: str) -> bool:

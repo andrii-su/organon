@@ -261,3 +261,67 @@ def test_extract_rs_crate_root_only_paths_are_not_linked(tmp_path):
     src = ws / "crates" / "core-lib" / "src"
     (src / "graph.rs").write_text("use crate::Thing;\nuse self::Inner;\n")
     assert _targets(src / "graph.rs", "imports") == set()
+
+
+def test_extract_rs_crate_roots_outside_src_keep_children_beside_them(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    cli = ws / "crates" / "cli"
+    (cli / "tests" / "common").mkdir()
+    (cli / "tests" / "common" / "mod.rs").write_text("pub fn setup() {}\n")
+    test = cli / "tests" / "integration.rs"
+    test.write_text("mod common;\n")
+    assert _targets(test, "mod") == {"mod.rs"}
+    (cli / "build_helpers.rs").write_text("")
+    build = cli / "build.rs"
+    build.write_text("mod build_helpers;\n")
+    assert _targets(build, "mod") == {"build_helpers.rs"}
+
+
+def test_extract_rs_inline_test_modules_do_not_link_to_the_parent(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    git = ws / "crates" / "core-lib" / "src" / "sources" / "git.rs"
+    git.write_text(
+        "pub fn f() {}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n"
+        "    use super::super::graph;\n"  # inside `tests`, this is `sources`
+        "    use crate::graph::Graph;\n"
+        "}\n"
+    )
+    assert _targets(git, "imports") == {"graph.rs"}  # from crate::, not super
+
+
+def test_extract_rs_ignores_comments_and_strings(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    main = ws / "crates" / "cli" / "src" / "main.rs"
+    main.write_text(
+        "use core_lib::{\n"
+        "    graph, // the graph; see core_lib::sources\n"
+        "    sources::git,\n"
+        "};\n"
+        'fn f() { log("core_lib::sources is unrelated"); let q = \'"\'; }\n'
+        "/* core_lib::sources */\n"
+    )
+    assert _targets(main, "imports") == {"graph.rs", "git.rs"}
+
+
+def test_extract_rs_lib_name_and_repo_boundary(tmp_path):
+    (tmp_path / "repo").mkdir()
+    ws = _rust_workspace(tmp_path / "repo")
+    (ws / ".git").mkdir()
+    core = ws / "crates" / "core-lib"
+    (core / "Cargo.toml").write_text(
+        '[package]\nname = "core-lib"\nversion = "0.1.0"\n\n[lib]\nname = "corelib"\n'
+    )
+    # A workspace manifest above the repository must not be used.
+    (tmp_path / "Cargo.toml").write_text('[workspace]\nmembers = ["*/*"]\n')
+    (tmp_path / "other" / "src").mkdir(parents=True)
+    (tmp_path / "other" / "Cargo.toml").write_text('[package]\nname = "other"\n')
+    (tmp_path / "other" / "src" / "x.rs").write_text("")
+    main = ws / "crates" / "cli" / "src" / "main.rs"
+    main.write_text("use corelib::graph;\nuse other::x;\n")
+    from ai.relations import extract
+
+    extract._workspace_crates_cached.cache_clear()
+    assert _targets(main, "imports") == {"graph.rs"}

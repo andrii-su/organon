@@ -19,7 +19,8 @@ from ai.indexer import (
     run_once,
     vector_coverage,
 )
-from ai.relations.store import relations_version
+from ai.relations.extract import RELATIONS_VERSION
+from ai.relations.store import relations_scopes_done
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
@@ -267,15 +268,23 @@ def test_run_once_backfills_relations_of_unchanged_files_once(tmp_db):
         assert mock_rels.call_count == 0  # ... and the backfill runs once
 
 
-def test_scoped_run_backfills_scope_but_keeps_version(tmp_db):
+def test_scoped_runs_backfill_each_scope_once(tmp_db):
+    entries = [{"path": "/src/main.py", "content_hash": "hash_main"}]
     with (
-        patch("ai.indexer.get_all_entries", return_value=[{"path": "/src/main.py", "content_hash": "hash_main"}]),
+        patch("ai.indexer.get_all_entries", return_value=entries),
         patch("ai.indexer.get_fts_paths", return_value={"/src/main.py"}),
         patch("ai.indexer.extract_relations", return_value=[]) as mock_rels,
     ):
+        # The watch indexer always runs scoped to its roots.
+        run_once(tmp_db, path_prefixes=["/src"])
+        assert {c.args[0] for c in mock_rels.call_args_list} == {"/src/main.py", "/src/utils.py"}
+        mock_rels.reset_mock()
+        run_once(tmp_db, path_prefixes=["/src"])
+        assert mock_rels.call_count == 0
+        # A narrower scope is covered; a full run still backfills the rest.
         run_once(tmp_db, path_prefixes=["/src/main.py"])
-        assert [c.args[0] for c in mock_rels.call_args_list] == ["/src/main.py"]
-    assert relations_version(db_path=tmp_db) == 0
+        assert mock_rels.call_count == 0
+    assert relations_scopes_done(RELATIONS_VERSION, db_path=tmp_db) == ["/src"]
 
 
 def test_run_once_returns_all_stat_keys(tmp_db):
