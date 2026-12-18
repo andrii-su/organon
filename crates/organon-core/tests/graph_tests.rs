@@ -994,3 +994,38 @@ fn purge_drops_snapshots_of_deleted_entities() {
     assert_eq!(graph.purge_sensitive_content().unwrap(), 1);
     assert_eq!(count(&db, "SELECT COUNT(*) FROM file_snapshots"), 0);
 }
+
+#[test]
+fn a_scan_batch_waits_for_another_writer_instead_of_failing() {
+    let (graph, db) = temp_graph();
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..3)
+        .map(|i| {
+            let path = dir.path().join(format!("f{i}.txt"));
+            std::fs::write(&path, format!("{i}\n")).unwrap();
+            let entity = Entity::from_path(path.to_str().unwrap()).unwrap();
+            let text = organon_core::graph::snapshot_text(&entity);
+            (entity, text)
+        })
+        .collect();
+
+    // Another process (the MCP server's freshness refresh) is mid-write and
+    // commits while the batch waits.
+    let other = rusqlite::Connection::open(db.path()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    other
+        .execute(
+            "INSERT INTO entity_history (entity_id, path, event, recorded_at, observation_gap)
+             VALUES ('x', '/elsewhere', 'created', 1, 0)",
+            [],
+        )
+        .unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let failed = graph.upsert_scanned_batch(&files).unwrap();
+    writer.join().unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(graph.all().unwrap().len(), 3);
+}

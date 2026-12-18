@@ -202,3 +202,31 @@ def test_index_file_never_stores_sensitive_files(monkeypatch):
     store.index_file("/repo/prod.env", "API_KEY=zzz", "h", db_path="unused")
 
     assert table.added == []
+
+
+def test_scoped_search_finds_hits_outside_the_global_nearest(monkeypatch, tmp_path):
+    """A small scope inside a large index: the nearest rows overall are all
+    outside the scope, yet the scope's own rows must still be returned."""
+    near = [1.0] + [0.0] * (store.EMBED_DIM - 1)
+    far = [0.0, 1.0] + [0.0] * (store.EMBED_DIM - 2)
+    table = store._get_table(str(tmp_path / "vec"))
+    rows = [(f"/home/me/other/{i}.md", near) for i in range(60)]
+    rows += [("/home/me/proj/a.rs", far), ("/home/me/proj/b.rs", far), ("/home/me/proj'x/c.rs", far)]
+    table.add(
+        [
+            {"path": p, "content_hash": p, "text_preview": p, "vector": v, "indexed_at": 1}
+            for p, v in rows
+        ]
+    )
+    monkeypatch.setattr(store, "embed_text", lambda _t: near)
+
+    hits = store.search("q", limit=5, db_path=str(tmp_path / "vec"), path_prefix="/home/me/proj/")
+    assert sorted(h["path"] for h in hits) == ["/home/me/proj/a.rs", "/home/me/proj/b.rs"]
+
+    quoted = store.search("q", limit=5, db_path=str(tmp_path / "vec"), path_prefix="/home/me/proj'x/")
+    assert [h["path"] for h in quoted] == ["/home/me/proj'x/c.rs"]
+
+    similar = store.search_by_path(
+        "/home/me/proj/a.rs", limit=5, db_path=str(tmp_path / "vec"), path_prefix="/home/me/proj/"
+    )
+    assert [h["path"] for h in similar] == ["/home/me/proj/b.rs"]

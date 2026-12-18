@@ -29,7 +29,9 @@ def _build_graph(binary: Path, workspace: Path, db: Path) -> None:
     indexed = False
     while time.monotonic() < deadline:
         line = proc.stderr.readline()
-        if "indexed " in line:
+        # A root that reconciles cleanly skips the full scan and logs that
+        # instead of an "indexed" count.
+        if "indexed " in line or "full scan skipped" in line:
             indexed = True
             break
         if proc.poll() is not None:

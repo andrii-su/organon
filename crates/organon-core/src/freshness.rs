@@ -30,8 +30,10 @@ pub struct Drift {
     pub new: Vec<String>,
     /// In the graph, gone from disk.
     pub deleted: Vec<String>,
-    /// In both, but size (or mtime) differs.
+    /// In both, but size (or mtime) differs, or the graph has no hash.
     pub changed: Vec<String>,
+    /// Unchanged files read since the graph last saw them: (path, atime).
+    pub accessed: Vec<(String, i64)>,
 }
 
 impl Drift {
@@ -59,12 +61,15 @@ pub struct ReconcileStats {
     /// Deletions held back by the mass-delete guard.
     pub deletes_skipped: usize,
     pub errors: usize,
+    /// Unchanged files whose newer access time was recorded.
+    pub accessed: usize,
 }
 
-/// Size and mtime of a file on disk, as the scanner would index it.
+/// Size, mtime and atime of a file on disk, as the scanner would index it.
 struct DiskFile {
     size: u64,
     mtime: Option<i64>,
+    atime: Option<i64>,
 }
 
 /// Compare the graph with the disk under `root` using metadata only.
@@ -107,6 +112,16 @@ pub fn reconcile(
     let indexed = indexed_under(&graph.lock_recover(), &root)?;
     let drift = compare(&disk, &indexed, use_git_timestamps);
     let mut stats = ReconcileStats::default();
+    // Reads while no watcher ran, so lifecycle sees them (metadata only).
+    if !drift.accessed.is_empty() {
+        match graph.lock_recover().touch_accessed_many(&drift.accessed) {
+            Ok(()) => stats.accessed = drift.accessed.len(),
+            Err(e) => warn!(
+                "reconcile {}: recording access times failed: {e:?}",
+                root.display()
+            ),
+        }
+    }
     if drift.is_fresh() {
         return Ok(stats);
     }
@@ -360,8 +375,12 @@ fn compare(
             Some(e) => {
                 let size_differs = e.size_bytes != file.size;
                 let mtime_differs = !use_git_timestamps && file.mtime != Some(e.modified_at);
-                if size_differs || mtime_differs {
+                // No hash: the file could not be read when indexed (e.g.
+                // permissions); read it again.
+                if size_differs || mtime_differs || e.content_hash.is_none() {
                     drift.changed.push(path.clone());
+                } else if let Some(atime) = file.atime.filter(|&a| a > e.accessed_at) {
+                    drift.accessed.push((path.clone(), atime));
                 }
             }
         }
@@ -425,16 +444,18 @@ fn walk_disk(
         if max_files.is_some_and(|max| files.len() >= max) {
             bail!("more than {} files under {}", files.len(), root.display());
         }
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64);
+        let secs = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+        };
+        let (mtime, atime) = (secs(meta.modified()), secs(meta.accessed()));
         files.insert(
             entry.path().to_string_lossy().to_string(),
             DiskFile {
                 size: meta.len(),
                 mtime,
+                atime,
             },
         );
     }

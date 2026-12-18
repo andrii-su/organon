@@ -33,8 +33,13 @@ from ai.embeddings.store import (
 )
 from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS, extract_text
 from ai.freshness import file_hash, mark_no_text, no_text_map
-from ai.relations.extract import extract_relations
-from ai.relations.store import delete_relations_from, upsert_relations
+from ai.relations.extract import RELATIONS_VERSION, extract_relations
+from ai.relations.store import (
+    delete_relations_from,
+    mark_relations_done,
+    relations_scopes_done,
+    upsert_relations,
+)
 from ai.routes.fastapi import discover_routes, replace_route_index
 
 logger = logging.getLogger(__name__)
@@ -310,6 +315,7 @@ def run_once(
     }
 
     no_text = no_text_map(db_path)
+    relations_done: set[str] = set()
     pending: list[tuple[str, str, str]] = []
     for entity in entities:
         path = entity["path"]
@@ -380,15 +386,8 @@ def run_once(
         else:
             logger.debug("vector up-to-date: %s", path)
 
-        # Extract and store explicit import/reference relations
-        try:
-            delete_relations_from(path, db_path=db_path)
-            rels = extract_relations(path)
-            if rels:
-                upsert_relations(rels, db_path=db_path)
-                logger.debug("relations: %d edges from %s", len(rels), path)
-        except Exception as e:
-            logger.debug("relation extraction failed for %s: %s", path, e)
+        _refresh_relations(path, db_path)
+        relations_done.add(path)
 
     _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
     if stats["indexed"] or pruned_vectors:
@@ -396,6 +395,7 @@ def run_once(
             compact(vectors_db_path)
         except Exception as e:
             logger.warning("vector store compaction failed (non-fatal): %s", e)
+    _backfill_relations(db_path, entities, relations_done, prefixes)
     _index_routes(db_path, active_paths, prefixes)
     logger.info(
         "done: %d indexed, %d skipped, %d sensitive skipped, %d errors (total %d)",
@@ -406,6 +406,57 @@ def run_once(
         stats["total"],
     )
     return stats
+
+
+def _refresh_relations(path: str, db_path: Path) -> None:
+    """Replace the explicit import/reference edges going out of ``path``."""
+    try:
+        delete_relations_from(path, db_path=db_path)
+        rels = extract_relations(path)
+        if rels:
+            upsert_relations(rels, db_path=db_path)
+            logger.debug("relations: %d edges from %s", len(rels), path)
+    except Exception as e:
+        logger.debug("relation extraction failed for %s: %s", path, e)
+
+
+def _backfill_relations(
+    db_path: Path, entities: list[dict], done: set[str], prefixes: list[str]
+) -> None:
+    """Re-extract relations of unchanged files once after the extractor improves.
+
+    Relations are otherwise extracted only for files being (re)indexed, so an
+    index built by an older extractor would keep its old edges until each file
+    changes. Done scopes are recorded per path prefix ("" for a full run), so
+    a scoped watch indexer backfills its roots once, not on every cycle.
+    """
+    scopes = prefixes or [""]
+    try:
+        finished = relations_scopes_done(RELATIONS_VERSION, db_path=db_path)
+    except Exception as e:
+        logger.debug("relations version check failed: %s", e)
+        return
+    pending = [
+        scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)
+    ]
+    if not pending:
+        return
+    count = 0
+    for entity in entities:
+        path = entity["path"]
+        if path in done or not _path_in_scope(path, [p for p in pending if p]):
+            continue
+        if is_ignored(path) or is_sensitive(path):
+            continue
+        _refresh_relations(path, db_path)
+        count += 1
+    mark_relations_done(pending, RELATIONS_VERSION, db_path=db_path)
+    logger.info("relations re-extracted for %d unchanged file(s)", count)
+
+
+def _scope_covers(outer: str, inner: str) -> bool:
+    """A backfill of ``outer`` covered every file under ``inner``."""
+    return outer == "" or inner == outer or inner.startswith(f"{outer}/")
 
 
 def _readable_file(path: str) -> bool:
