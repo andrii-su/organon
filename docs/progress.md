@@ -30,6 +30,8 @@ Independent, each from `main`:
 - #267 feat(mcp): paginate `get_impact` (limit 50, offset, `has_more`).
 - #271 fix(ignore): files inside `.organonignore`d directories were still
   indexed by the scanner and watcher (found by the #266 review).
+- #272 perf(scan): batched write transactions, snapshot text read in parallel.
+  Cold scan of 10.5k files ~35 s → ~13.9 s (debug build); same DB contents.
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -72,8 +74,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ### Next
 
-1. Cold scan: one SQLite transaction per file and the graph mutex per file;
-   batch upserts (measure with a release build, in CI if needed).
+1. Cold scan is done (#272); a release-build measurement is still open.
 2. Source authors/revisions in history, so `prepare_edit` can say who changed
    a synced file.
 3. Drive / Dropbox / OneDrive adapters (plan in docs/sources.md): each needs
@@ -81,8 +82,9 @@ repo-policy checks until their base merges. Their Rust tests were run locally
    step. S3 with temporary STS credentials (session token header).
 4. WebDAV: skip unchanged subtrees (needs the previous listing in source
    state); RFC 6578 deltas where the server supports them.
-5. Run the S3 adapter once against a real MinIO in CI (service container),
-   since the signature itself is only checked by curl.
+5. S3 and WebDAV were checked by hand against real servers (`rclone serve
+   s3` / `rclone serve webdav`, see #268 and #260). A CI job could run the
+   same check: rclone is one static binary.
 
 ### Open questions (owner)
 
@@ -110,7 +112,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 22 PRs (#250–#271): 11 independent of each other, the rest in two stacks
+- 23 PRs (#250–#272): 11 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
@@ -120,13 +122,14 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 - Biggest wins:
   - hybrid search 6.5 s → 0.8 s per call (#252);
   - vector query 517 → 24 ms (#253);
-  - warm watcher start 20 s → 0.9 s (#266);
+  - warm watcher start 20 s → 0.9 s (#266), cold scan ~35 s → ~14 s (#272);
   - `build_context` −30% bytes (#264);
   - the Rust relation graph went from empty to useful: graph.rs dependents
     0 → 21 (#262).
 - Change sources: the trait and engine, plus git, WebDAV/Nextcloud and S3
   adapters, all tested against local fakes (no network, no keys). Drive,
   Dropbox and OneDrive are planned in [sources.md](sources.md).
-- Not verified here: the S3 signature against a real server (curl computes
-  it), and Rust CI on the stacked PRs until their bases merge.
+- The S3 and WebDAV adapters also passed hand checks against real servers
+  (rclone, on localhost). Not verified here: release-build timings, and Rust
+  CI on the stacked PRs until their bases merge.
 

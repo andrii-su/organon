@@ -134,4 +134,5 @@ Indexing and watching:
 | No-op `organon index` | 1.07 s | 0.35 s | #253 |
 | Vector query on the index | 517 ms | 24 ms | #253 (compaction) |
 | `organon watch` warm start, 10.5k files | 20.3 s | 0.93 s | #266 |
+| Cold full scan, 10.5k files (debug) | ~35 s | ~13.9 s | #272 |
 | WebDAV sync with nothing changed (4 collections) | 4 PROPFIND | 1 PROPFIND | #269 |
