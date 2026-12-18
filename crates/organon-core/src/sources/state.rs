@@ -104,6 +104,17 @@ impl State {
         Ok(())
     }
 
+    /// `key` and every key below it (`key/...`), for path-keyed sources.
+    pub fn keys_under(&self, key: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM objects
+             WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || '/'
+             ORDER BY key",
+        )?;
+        let keys = stmt.query_map(params![key], |r| r.get(0))?;
+        Ok(keys.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn keys(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare("SELECT key FROM objects ORDER BY key")?;
         let keys = stmt.query_map([], |r| r.get(0))?;
