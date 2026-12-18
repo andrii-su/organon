@@ -142,6 +142,12 @@ pub(crate) fn cmd_watch(
             Err(e) => eprintln!("warning: reconcile failed for {}: {e}", root.path.display()),
         }
     }
+    // Sync sources before the scan so the scan indexes what they bring;
+    // later syncs are picked up by the watcher.
+    let synced_sources = crate::source_cmd::watched_sources(&config.sources, &roots);
+    for source in &synced_sources {
+        crate::source_cmd::sync_logged(source);
+    }
     let mut stats = organon_core::scanner::ScanStats {
         total: 0,
         indexed: 0,
@@ -213,6 +219,7 @@ pub(crate) fn cmd_watch(
     let _refresh_handle =
         scanner::schedule_lifecycle_refresh(Arc::clone(&graph), 6, config.lifecycle.clone());
     let _archive_handle = schedule_history_archive(Arc::clone(&graph), config.history.clone());
+    let _source_handles = crate::source_cmd::schedule_source_sync(synced_sources);
 
     let mut indexer_child = if !no_index {
         let envs = python_env(config);
