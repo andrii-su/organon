@@ -1125,30 +1125,35 @@ impl Graph {
     /// Full-text search. Returns (path, rank) pairs sorted by relevance; the
     /// rank is SQLite's `bm25()`, negative, lower is better (see
     /// [`fts_relevance`]).
-    pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
-        let sanitized = query
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.') {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>();
-        let sanitized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
-        if sanitized.is_empty() {
+    ///
+    /// Each word of `query` is a quoted FTS5 phrase, so `graph.rs`,
+    /// `src/graph` or `search-mode` are searched as text instead of failing
+    /// as FTS5 syntax, and `AND`/`OR`/`NOT` in the query are plain words.
+    /// Phrases are OR-ed: a file needs any of them, and bm25 ranks files
+    /// matching more (and rarer) words first. With AND, a natural-language
+    /// query matched only files containing every word, usually none.
+    ///
+    /// `path_prefix` keeps only paths starting with it, before the `LIMIT`:
+    /// with OR-ed words, common words match files everywhere in the index,
+    /// and filtering after the limit could leave no in-scope hits.
+    pub fn fts_search(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let Some(fts_query) = fts_any_term_query(query) else {
             return Ok(vec![]);
-        }
-
+        };
         let mut stmt = self.conn.prepare(
             "SELECT path, bm25(entities_fts) AS score
              FROM entities_fts
              WHERE entities_fts MATCH ?1
+               AND (?3 IS NULL OR substr(path, 1, length(?3)) = ?3)
              ORDER BY score
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![sanitized, limit as i64], |row| {
+        let rows = stmt.query_map(params![fts_query, limit as i64, path_prefix], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?;
         let results: rusqlite::Result<Vec<_>> = rows.collect();
@@ -1481,6 +1486,19 @@ fn capture_text(entity: &Entity) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// FTS5 query matching any word of `query`, each word a quoted phrase.
+/// Words are split on whitespace and on characters other than letters,
+/// digits and `_ - / .`; `None` when no word is left.
+fn fts_any_term_query(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+        .map(|word| word.trim_matches(|c| matches!(c, '-' | '/' | '.')))
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{word}\""))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
 /// Map an FTS5 `bm25()` rank to a relevance in `[0, 1)`, higher is better.
 /// `bm25()` is negative with better matches more negative, so clamping it at
 /// zero (as an older formula did) scored every hit the same.
@@ -1744,6 +1762,68 @@ mod tests {
     #[test]
     fn truncate_shorter_than_limit_is_identity() {
         assert_eq!(truncate_on_char_boundary("hello", 4000), "hello");
+    }
+
+    #[test]
+    fn fts_query_quotes_each_word_and_matches_any() {
+        assert_eq!(
+            fts_any_term_query("graph.rs NOT src/graph, search-mode?").as_deref(),
+            Some(r#""graph.rs" OR "NOT" OR "src/graph" OR "search-mode""#)
+        );
+        assert_eq!(fts_any_term_query("  -- ./ ?! "), None);
+        assert_eq!(
+            fts_any_term_query("say \"hi\"").as_deref(),
+            Some(r#""say" OR "hi""#)
+        );
+    }
+
+    #[test]
+    fn fts_search_takes_file_names_and_natural_language() {
+        let (g, _f) = tmp_graph();
+        g.update_fts(
+            "/r/graph.rs",
+            "graph.rs",
+            "pub fn fts_search() uses bm25 ranking",
+        )
+        .unwrap();
+        g.update_fts("/r/watch.rs", "watch.rs", "the watcher skips ignored files")
+            .unwrap();
+        g.update_fts("/r/notes.md", "notes.md", "search-mode notes")
+            .unwrap();
+        let top = |q: &str| {
+            g.fts_search(q, None, 5)
+                .unwrap()
+                .first()
+                .map(|(path, _)| path.clone())
+        };
+        // These were FTS5 syntax errors.
+        assert_eq!(top("graph.rs").as_deref(), Some("/r/graph.rs"));
+        assert_eq!(top("search-mode").as_deref(), Some("/r/notes.md"));
+        assert_eq!(top("NOT bm25").as_deref(), Some("/r/graph.rs"));
+        // Not every word needs to match.
+        assert_eq!(
+            top("how does the watcher skip ignored files").as_deref(),
+            Some("/r/watch.rs")
+        );
+        assert!(g.fts_search("?!", None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fts_search_applies_the_path_prefix_before_the_limit() {
+        let (g, _f) = tmp_graph();
+        for i in 0..5 {
+            let path = format!("/other/f{i}.md");
+            g.update_fts(&path, "f.md", "files files files").unwrap();
+        }
+        g.update_fts("/proj/watch.rs", "watch.rs", "the watcher skips files")
+            .unwrap();
+        // The other files rank higher for "files" and would fill a limit of 2.
+        let hits = g.fts_search("files", Some("/proj/"), 2).unwrap();
+        assert_eq!(
+            hits.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["/proj/watch.rs"]
+        );
+        assert_eq!(g.fts_search("files", None, 2).unwrap().len(), 2);
     }
 
     #[test]
