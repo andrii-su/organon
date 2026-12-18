@@ -98,8 +98,12 @@ organon watch ~/.organon/sources/notes/files   # index a mirror like any directo
 
 WebDAV and S3 sources need `curl` on `PATH`; S3 needs a curl with
 `--aws-sigv4` (tested with 7.88; an older curl fails with an unknown-option
-error rather than sending the keys unsigned). A sync that fails for one source
-still syncs the others and exits non-zero.
+error rather than sending the keys unsigned). curl runs with `-q`, so
+`~/.curlrc` does not apply; set proxies with the usual `https_proxy`
+variables. A WebDAV source with a password must use `https://` (Basic auth
+over plain HTTP is readable on the network); only `localhost`, `127.x` and
+`[::1]` may use `http://`. Responses over 128 MiB are refused. A sync that
+fails for one source still syncs the others and exits non-zero.
 
 In a full listing (WebDAV, S3), an object that cannot be downloaded or written
 (an archived S3 object, a key denied by policy, a file where a directory must

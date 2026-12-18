@@ -32,7 +32,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::git::GitSource;
-use super::http::CurlTransport;
+use super::http::{is_loopback_url, CurlTransport};
 use super::s3::S3Source;
 use super::webdav::WebDavSource;
 use super::ChangeSource;
@@ -124,6 +124,23 @@ impl SourceConfig {
         if let Some(mirror) = &self.mirror {
             if !mirror.is_absolute() {
                 bail!("source {}: mirror must be an absolute path", self.name);
+            }
+        }
+        if let SourceKind::Webdav {
+            url,
+            password_env: Some(_),
+            ..
+        } = &self.kind
+        {
+            let plain = url
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("http://"));
+            if plain && !is_loopback_url(url) {
+                bail!(
+                    "source {}: refusing to send the WebDAV password over plain http:// \
+                     (Basic auth is readable on the network); use https://",
+                    self.name
+                );
             }
         }
         if let Some(secs) = self.sync_interval_secs {
@@ -241,6 +258,34 @@ password_env = "NOTES_TOKEN"
 mirror = "/data/notes"
 sync_interval_secs = 300
 "#;
+
+    #[test]
+    fn webdav_passwords_need_https_off_localhost() {
+        let source = |url: &str, password_env: Option<&str>| SourceConfig {
+            name: "n".into(),
+            kind: SourceKind::Webdav {
+                url: url.into(),
+                user: Some("me".into()),
+                password_env: password_env.map(str::to_string),
+            },
+            mirror: None,
+            sync_interval_secs: None,
+        };
+        let err = source("HTTP://cloud.example.com/dav/", Some("T"))
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("plain http://"), "{err}");
+        assert!(source("https://cloud.example.com/dav/", Some("T"))
+            .validate()
+            .is_ok());
+        assert!(source("http://127.0.0.1:8080/dav/", Some("T"))
+            .validate()
+            .is_ok());
+        // Without a password nothing secret is sent.
+        assert!(source("http://cloud.example.com/dav/", None)
+            .validate()
+            .is_ok());
+    }
 
     #[test]
     fn parses_both_kinds_with_defaults() {
