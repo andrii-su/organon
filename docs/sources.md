@@ -79,6 +79,7 @@ user = "me"
 password_env = "ORGANON_NOTES_PASSWORD"   # app password, read from the environment
 # mirror = "/abs/path"       # default ~/.organon/sources/<name>/files
 sync_interval_secs = 300     # optional (at least 60): `organon watch` keeps it in sync
+# max_delete_percent = 50    # default 50; see "Mass-delete guard" below
 
 [[sources]]
 name = "reports"
@@ -93,6 +94,7 @@ secret_key_env = "ORGANON_S3_SECRET"
 ```bash
 organon source list
 organon source sync            # all sources; or: organon source sync notes --json
+organon source status          # how the last sync of each source ended
 organon watch ~/.organon/sources/notes/files   # index a mirror like any directory
 ```
 
@@ -107,6 +109,23 @@ go) is reported under `skipped` and retried next time; the rest is synced.
 Objects larger than 100 MiB are skipped. Credential and rate-limit errors
 stop the sync, as does any error in a delta (git), whose cursor must not move
 past a change that was not applied.
+
+### Mass-delete guard
+
+A full listing (WebDAV, S3) deletes mirrored files whose objects it no longer
+lists. A wrong `prefix`, an emptied bucket or a proxy that changes the URL
+path would make that every file, so the sync holds the deletes back when:
+
+- the listing has no objects at all while the mirror has files, or
+- the mirror has at least 10 files and more than `max_delete_percent` of them
+  (default 50) would go.
+
+Everything else in the sync is applied. The held deletes are logged, shown by
+`organon source sync` and `organon source status` (`held_deletes` and
+`held_reason` in `--json`), and checked again on every sync. When the deletes
+are real, apply them once with `organon source sync <name>
+--allow-mass-delete`. WebDAV hrefs are compared with the configured `url`
+after percent-decoding, so `%C3%A9` and `%c3%a9` (or `é`) are the same path.
 
 With `sync_interval_secs`, `organon watch` syncs the source itself: once
 before its initial scan, then every interval. It only syncs sources whose

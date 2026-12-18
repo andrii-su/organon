@@ -66,7 +66,8 @@ impl Default for SyncOptions {
 }
 
 /// What one sync did. Paths are relative to the mirror root.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SyncReport {
     pub created: usize,
     pub updated: usize,
@@ -91,6 +92,21 @@ pub struct SyncReport {
     pub cursor_reset: bool,
 }
 
+/// How the last sync of a source ended (`organon source status`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SyncStatus {
+    /// Unix seconds when it finished.
+    pub finished_at: i64,
+    /// Objects mirrored now.
+    pub tracked: usize,
+    /// What it did, when it succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<SyncReport>,
+    /// Why it failed, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Mirrors one source into a directory.
 pub struct SyncEngine {
     mirror: PathBuf,
@@ -111,6 +127,55 @@ impl SyncEngine {
 
     /// Pull every change since the saved cursor into the mirror.
     pub fn sync(
+        &mut self,
+        source: &mut dyn ChangeSource,
+        opts: &SyncOptions,
+    ) -> Result<SyncReport> {
+        let outcome = self.sync_inner(source, opts);
+        // `organon source status` shows this; failing to record it must not
+        // turn a finished sync into an error.
+        let recorded = match &outcome {
+            Ok(report) => serde_json::to_string(report)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| self.state.set_last_sync(unix_now(), Some(&json), None)),
+            Err(e) => self
+                .state
+                .set_last_sync(unix_now(), None, Some(&format!("{e:#}"))),
+        };
+        if let Err(e) = recorded {
+            warn!(
+                "source {}: recording the sync outcome: {e:#}",
+                source.name()
+            );
+        }
+        outcome
+    }
+
+    /// How the last sync of the state at `state_db` ended, without creating
+    /// anything: `None` if the source was never synced.
+    pub fn status(state_db: &Path) -> Result<Option<SyncStatus>> {
+        if !state_db.exists() {
+            return Ok(None);
+        }
+        let state = State::open(state_db)?;
+        let tracked = state.keys()?.len();
+        let Some(last) = state.last_sync()? else {
+            return Ok(None);
+        };
+        let report = last
+            .report
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .context("reading the last sync report")?;
+        Ok(Some(SyncStatus {
+            finished_at: last.finished_at,
+            tracked,
+            report,
+            error: last.error,
+        }))
+    }
+
+    fn sync_inner(
         &mut self,
         source: &mut dyn ChangeSource,
         opts: &SyncOptions,
@@ -744,6 +809,24 @@ mod tests {
         };
         let r = fx.engine.sync(&mut src, &opts).unwrap();
         assert_eq!((r.deleted, r.held_deletes), (10, 0), "{r:?}");
+    }
+
+    #[test]
+    fn status_reports_the_last_sync_and_held_deletes() {
+        let mut fx = Fx::new();
+        let db = fx.dir.path().join("state.db");
+        assert_eq!(SyncEngine::status(&db).unwrap(), None, "never synced");
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        fx.sync(&mut src);
+        src.page(vec![], "c2", false, true);
+        let report = fx.sync(&mut src);
+
+        let st = SyncEngine::status(&db).unwrap().unwrap();
+        assert_eq!((st.tracked, st.error), (3, None));
+        assert_eq!(st.report.as_ref(), Some(&report));
+        assert_eq!(st.report.unwrap().held_deletes, 3);
     }
 
     #[test]

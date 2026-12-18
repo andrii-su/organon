@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use organon_core::config::{organon_home, OrgConfig};
-use organon_core::sources::{SourceConfig, SyncEngine, SyncOptions, SyncReport};
+use organon_core::sources::{SourceConfig, SyncEngine, SyncReport};
 
 use crate::cli_types::SourceCmd;
 
@@ -20,7 +20,12 @@ pub(crate) fn cmd_source(action: SourceCmd) -> Result<()> {
         .with_context(|| format!("reading sources from {}", path.display()))?;
     match action {
         SourceCmd::List { json } => list(&config.sources, json),
-        SourceCmd::Sync { name, json } => sync(&config.sources, name.as_deref(), json),
+        SourceCmd::Sync {
+            name,
+            allow_mass_delete,
+            json,
+        } => sync(&config.sources, name.as_deref(), allow_mass_delete, json),
+        SourceCmd::Status { name, json } => status(&config.sources, name.as_deref(), json),
     }
 }
 
@@ -53,7 +58,8 @@ fn list(sources: &[SourceConfig], json: bool) -> Result<()> {
     Ok(())
 }
 
-fn sync(sources: &[SourceConfig], name: Option<&str>, json: bool) -> Result<()> {
+/// The sources named `name` (all when `None`); an error when none match.
+fn select<'a>(sources: &'a [SourceConfig], name: Option<&str>) -> Result<Vec<&'a SourceConfig>> {
     let selected: Vec<_> = sources
         .iter()
         .filter(|s| name.is_none_or(|n| s.name == n))
@@ -64,11 +70,53 @@ fn sync(sources: &[SourceConfig], name: Option<&str>, json: bool) -> Result<()> 
             None => bail!("no [[sources]] in config"),
         }
     }
+    Ok(selected)
+}
+
+fn status(sources: &[SourceConfig], name: Option<&str>, json: bool) -> Result<()> {
+    let mut rows = Vec::new();
+    for cfg in select(sources, name)? {
+        let status = SyncEngine::status(&cfg.state_db())?;
+        if json {
+            rows.push(serde_json::json!({"name": cfg.name, "mirror": cfg.mirror_dir(), "last_sync": status}));
+            continue;
+        }
+        match status {
+            None => println!("{}: never synced", cfg.name),
+            Some(st) => {
+                let ago = unix_now().saturating_sub(st.finished_at);
+                match (&st.report, &st.error) {
+                    (_, Some(e)) => println!("{}: last sync failed {ago}s ago: {e}", cfg.name),
+                    (Some(r), None) => {
+                        println!(
+                            "{}: last sync {ago}s ago, {} file(s) mirrored",
+                            cfg.name, st.tracked
+                        );
+                        print_held(&cfg.name, r);
+                    }
+                    (None, None) => println!("{}: last sync {ago}s ago", cfg.name),
+                }
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    }
+    Ok(())
+}
+
+fn sync(
+    sources: &[SourceConfig],
+    name: Option<&str>,
+    allow_mass_delete: bool,
+    json: bool,
+) -> Result<()> {
+    let selected = select(sources, name)?;
     let env = |key: &str| std::env::var(key).ok();
     let mut results = Vec::new();
     let mut failed = 0;
     for cfg in selected {
-        let outcome = run_one(cfg, &env);
+        let outcome = run_one(cfg, &env, allow_mass_delete);
         if json {
             results.push(match &outcome {
                 Ok(r) => {
@@ -114,12 +162,21 @@ pub(crate) fn watched_sources(sources: &[SourceConfig], roots: &[PathBuf]) -> Ve
 /// Sync one source and log the outcome; errors are logged, not returned.
 pub(crate) fn sync_logged(cfg: &SourceConfig) {
     let env = |key: &str| std::env::var(key).ok();
-    match run_one(cfg, &env) {
-        Ok(r) if r.created + r.updated + r.renamed + r.deleted > 0 => eprintln!(
-            "source {}: {} created, {} updated, {} renamed, {} deleted",
-            cfg.name, r.created, r.updated, r.renamed, r.deleted
-        ),
-        Ok(_) => {}
+    match run_one(cfg, &env, false) {
+        Ok(r) => {
+            if r.created + r.updated + r.renamed + r.deleted > 0 {
+                eprintln!(
+                    "source {}: {} created, {} updated, {} renamed, {} deleted",
+                    cfg.name, r.created, r.updated, r.renamed, r.deleted
+                );
+            }
+            if let Some(reason) = &r.held_reason {
+                eprintln!(
+                    "warning: source {}: held back {} delete(s): {reason}; check the source, then run `organon source sync {} --allow-mass-delete`",
+                    cfg.name, r.held_deletes, cfg.name
+                );
+            }
+        }
         Err(e) => eprintln!("warning: source {} sync failed: {e:#}", cfg.name),
     }
 }
@@ -148,10 +205,30 @@ fn mirror_is_watched(mirror: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| mirror.starts_with(root))
 }
 
-fn run_one(cfg: &SourceConfig, env: &dyn Fn(&str) -> Option<String>) -> Result<SyncReport> {
+fn run_one(
+    cfg: &SourceConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+    allow_mass_delete: bool,
+) -> Result<SyncReport> {
     let mut source = cfg.open(env)?;
     let mut engine = SyncEngine::open(&cfg.mirror_dir(), &cfg.state_db())?;
-    engine.sync(source.as_mut(), &SyncOptions::default())
+    engine.sync(source.as_mut(), &cfg.sync_options(allow_mass_delete))
+}
+
+/// Explain held-back deletes and how to apply them.
+fn print_held(name: &str, r: &SyncReport) {
+    if let Some(reason) = &r.held_reason {
+        println!("  ! held back {} delete(s): {reason}", r.held_deletes);
+        println!(
+            "    check the source config; to apply them: organon source sync {name} --allow-mass-delete"
+        );
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn print_outcome(cfg: &SourceConfig, outcome: &Result<SyncReport>) {
@@ -175,6 +252,7 @@ fn print_outcome(cfg: &SourceConfig, outcome: &Result<SyncReport>) {
             for line in r.conflicts.iter().chain(&r.skipped) {
                 println!("  ! {line}");
             }
+            print_held(&cfg.name, r);
             println!("  mirror: {}", cfg.mirror_dir().display());
         }
     }
