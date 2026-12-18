@@ -48,6 +48,9 @@ Independent, each from `main`:
   or `-` (`graph.rs`, `config.toml`, `search-mode`) failed with an FTS5
   syntax error, failing hybrid search too; words were AND-ed, so
   natural-language queries found nothing. Now quoted words, OR-ed.
+- #278 feat(mcp): paths relative to the session scope (`src/lib.rs`) were
+  rejected as "outside MCP session scope"; now resolved against the scope,
+  with `..` normalised so it cannot leave it.
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -128,7 +131,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 28 PRs (#250–#277): 11 independent of each other, the rest in two stacks
+- 29 PRs (#250–#278): 11 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.

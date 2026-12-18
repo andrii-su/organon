@@ -131,6 +131,7 @@ Each row was measured on its PR's branch; see the PR for details.
 | Vector search scoped to `crates/organon-core`, limit 10 | 5 hits | 10 hits | #276 |
 | `search_files` `graph.rs` / `config.toml` (fts, hybrid) | FTS5 syntax error | results | #277 |
 | fts, 3 natural-language questions | 0 hits each | relevant files | #277 |
+| `get_entity` / `get_impact` / `get_history` with `crates/…/graph.rs` | "outside MCP session scope" | the file | #278 |
 
 Indexing and watching:
 
