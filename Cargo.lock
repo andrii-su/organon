@@ -1058,8 +1058,6 @@ name = "organon-core"
 version = "1.4.0"
 dependencies = [
  "anyhow",
- "chrono",
- "env_logger",
  "globset",
  "hex",
  "ignore",
@@ -1071,7 +1069,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tokio",
  "toml",
  "uuid",
  "walkdir 3.1.1",
