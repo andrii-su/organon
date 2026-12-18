@@ -124,6 +124,20 @@ impl State {
             .optional()?)
     }
 
+    /// The object at a path equal to `path` ignoring ASCII case, other than
+    /// `path` itself: on a case-insensitive mirror both are one file.
+    pub fn by_path_ignoring_case(&self, path: &str) -> Result<Option<Tracked>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT key, path, version, content_hash FROM objects
+                 WHERE path = ?1 COLLATE NOCASE AND path != ?1 LIMIT 1",
+                params![path],
+                row_to_tracked,
+            )
+            .optional()?)
+    }
+
     /// Store `t` and drop the row of `retire` (the key `t` replaces) in one
     /// transaction, so a failed write never loses the old row.
     pub fn replace(&self, retire: Option<&str>, t: &Tracked) -> Result<()> {
@@ -144,6 +158,17 @@ impl State {
         self.conn
             .execute("DELETE FROM objects WHERE key = ?1", params![key])?;
         Ok(())
+    }
+
+    /// `key` and every key below it (`key/...`), for path-keyed sources.
+    pub fn keys_under(&self, key: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key FROM objects
+             WHERE key = ?1 OR substr(key, 1, length(?1) + 1) = ?1 || '/'
+             ORDER BY key",
+        )?;
+        let keys = stmt.query_map(params![key], |r| r.get(0))?;
+        Ok(keys.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn keys(&self) -> Result<Vec<String>> {
