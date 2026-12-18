@@ -84,8 +84,17 @@ organon source sync            # all sources; or: organon source sync notes --js
 organon watch ~/.organon/sources/notes/files   # index a mirror like any directory
 ```
 
-WebDAV and S3 sources need `curl` on `PATH` (S3: curl 7.75 or newer). A sync
-that fails for one source still syncs the others and exits non-zero.
+WebDAV and S3 sources need `curl` on `PATH`; S3 needs a curl with
+`--aws-sigv4` (tested with 7.88; an older curl fails with an unknown-option
+error rather than sending the keys unsigned). A sync that fails for one source
+still syncs the others and exits non-zero.
+
+In a full listing (WebDAV, S3), an object that cannot be downloaded or written
+(an archived S3 object, a key denied by policy, a file where a directory must
+go) is reported under `skipped` and retried next time; the rest is synced.
+Objects larger than 100 MiB are skipped. Credential and rate-limit errors
+stop the sync, as does any error in a delta (git), whose cursor must not move
+past a change that was not applied.
 
 ## Providers
 
@@ -125,6 +134,8 @@ Notes per provider, from their docs:
   `S3Source` signs with `curl --aws-sigv4 aws:amz:<region>:s3` (keys on curl's
   stdin), so AWS, MinIO, R2 (`region = "auto"`), B2 and Wasabi work with the
   bucket URL in either style. Directory placeholder keys (`dir/`) are skipped.
+  Objects in Glacier or Deep Archive fail with `InvalidObjectState` until
+  restored and show up as skipped; a mirrored copy stays in place.
   Temporary STS credentials (session tokens) are not supported yet.
   ([curl --aws-sigv4](https://curl.se/docs/manpage.html#--aws-sigv4))
 - **Google Drive.** Start from `changes.getStartPageToken`, page

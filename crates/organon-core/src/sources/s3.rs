@@ -15,6 +15,18 @@ use super::http::{HttpRequest, HttpTransport};
 use super::webdav::{decode_entities, percent_encode_path};
 use super::{Change, ChangePage, ChangeSource, RemoteObject, SourceError};
 
+/// S3 error codes on an object GET that mean the credentials, not the
+/// object, are refused (an empty code: no S3 error body).
+const CREDENTIAL_ERRORS: &[&str] = &[
+    "",
+    "InvalidAccessKeyId",
+    "SignatureDoesNotMatch",
+    "ExpiredToken",
+    "InvalidToken",
+    "AccountProblem",
+    "AllAccessDisabled",
+];
+
 /// SHA-256 of an empty body: the payload hash of every request we send.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -73,21 +85,32 @@ impl<T: HttpTransport> S3Source<T> {
         })
     }
 
-    fn get(&self, url: String) -> Result<Vec<u8>, SourceError> {
+    /// GET with the S3 error code in failures. Listing errors are about the
+    /// bucket. For one `object`, a 403 is an auth error only when the code
+    /// says the credentials are wrong; others (an archived object, a key
+    /// denied by policy) concern that object, which the engine skips.
+    fn get(&self, url: String, object: bool) -> Result<Vec<u8>, SourceError> {
         let resp = self.transport.send(&HttpRequest {
             method: "GET".into(),
             url: url.clone(),
             headers: vec![("x-amz-content-sha256".into(), EMPTY_SHA256.into())],
             body: None,
         })?;
-        resp.check_common()?;
-        match resp.status {
-            200 => Ok(resp.body),
-            status => Err(SourceError::Other(anyhow!(
-                "GET {url}: HTTP {status}: {}",
-                s3_error_code(&resp.body).unwrap_or_default()
-            ))),
+        if resp.status == 200 {
+            return Ok(resp.body);
         }
+        let code = s3_error_code(&resp.body).unwrap_or_default();
+        if object && resp.status == 403 && !CREDENTIAL_ERRORS.contains(&code.as_str()) {
+            return Err(SourceError::Other(anyhow!("GET {url}: HTTP 403 {code}")));
+        }
+        resp.check_common().map_err(|e| match e {
+            SourceError::Auth(msg) => SourceError::Auth(format!("{msg} {code}")),
+            other => other,
+        })?;
+        Err(SourceError::Other(anyhow!(
+            "GET {url}: HTTP {} {code}",
+            resp.status
+        )))
     }
 
     fn list(&self, token: Option<&str>) -> Result<ListPage, SourceError> {
@@ -101,7 +124,7 @@ impl<T: HttpTransport> S3Source<T> {
         if !self.prefix.is_empty() {
             query.push(format!("prefix={}", encode_component(&self.prefix)));
         }
-        let body = self.get(format!("{}/?{}", self.bucket_url, query.join("&")))?;
+        let body = self.get(format!("{}/?{}", self.bucket_url, query.join("&")), false)?;
         parse_list(&String::from_utf8_lossy(&body)).ok_or_else(|| {
             SourceError::Other(anyhow!("listing {}: not a ListBucketResult", self.name))
         })
@@ -154,11 +177,8 @@ impl<T: HttpTransport> ChangeSource for S3Source<T> {
     }
 
     fn fetch(&mut self, object: &RemoteObject) -> Result<Vec<u8>, SourceError> {
-        self.get(format!(
-            "{}/{}",
-            self.bucket_url,
-            percent_encode_path(&object.key)
-        ))
+        let url = format!("{}/{}", self.bucket_url, percent_encode_path(&object.key));
+        self.get(url, true)
     }
 }
 
@@ -178,10 +198,12 @@ fn parse_list(xml: &str) -> Option<ListPage> {
     if !xml.contains("<ListBucketResult") {
         return None;
     }
+    // An entry without a key or ETag fails the page: dropping it would make
+    // the snapshot delete the mirrored copy.
     let objects = xml
         .split("<Contents>")
         .skip(1)
-        .filter_map(|block| {
+        .map(|block| {
             let block = &block[..block.find("</Contents>")?];
             Some(S3Object {
                 key: element(block, "Key")?,
@@ -190,7 +212,7 @@ fn parse_list(xml: &str) -> Option<ListPage> {
                 last_modified: element(block, "LastModified").and_then(|t| parse_iso8601(&t)),
             })
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     let truncated = element(xml, "IsTruncated").as_deref() == Some("true");
     let next_token = element(xml, "NextContinuationToken").filter(|_| truncated);
     if truncated && next_token.is_none() {

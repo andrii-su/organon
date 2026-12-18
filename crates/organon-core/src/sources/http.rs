@@ -140,13 +140,18 @@ impl HttpTransport for CurlTransport {
                 curl_quote(&format!("{user}:{password}"))
             ));
         }
-        if let Some(provider) = &self.aws_sigv4 {
-            config.push(format!("aws-sigv4 = {}", curl_quote(provider)));
-        }
         if let Some(body) = &req.body {
             config.push(format!("data-binary = {}", curl_quote(body)));
         }
-        let mut child = Command::new("curl")
+        let mut cmd = Command::new("curl");
+        // On the command line, not in the config: curl skips unknown config
+        // options silently, so a curl without SigV4 would send the keys as
+        // Basic auth; an unknown argument makes it fail instead. The provider
+        // string is not secret.
+        if let Some(provider) = &self.aws_sigv4 {
+            cmd.arg("--aws-sigv4").arg(provider);
+        }
+        let mut child = cmd
             .args(["--silent", "--show-error", "--config", "-", "--dump-header"])
             .arg(headers_file.path())
             .stdin(Stdio::piped())

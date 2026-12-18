@@ -190,6 +190,7 @@ fn no_sleep() -> SyncOptions {
         max_retries: 3,
         max_backoff: Duration::from_secs(1),
         sleep: Box::new(|_| {}),
+        ..SyncOptions::default()
     }
 }
 

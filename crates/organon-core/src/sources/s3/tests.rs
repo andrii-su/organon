@@ -47,6 +47,13 @@ fn parses_list_pages_with_entities_and_multipart_etags() {
     assert!(parse_list("<Error><Code>NoSuchBucket</Code></Error>").is_none());
     let truncated_without_token = LIST_SAMPLE.replace("NextContinuationToken", "Other");
     assert!(parse_list(&truncated_without_token).is_none());
+    let entry_without_etag = LIST_SAMPLE
+        .replacen("<ETag>", "<Other>", 1)
+        .replacen("</ETag>", "</Other>", 1);
+    assert!(
+        parse_list(&entry_without_etag).is_none(),
+        "a dropped entry would be deleted"
+    );
 }
 
 #[test]
@@ -86,6 +93,8 @@ struct FakeS3 {
     lists: usize,
     /// Every request target, to check that keys never reach the URL query.
     targets: Vec<String>,
+    /// Keys whose GET fails with 403 InvalidObjectState (Glacier).
+    archived: Vec<String>,
 }
 
 impl FakeS3 {
@@ -220,9 +229,18 @@ fn serve(s3: Arc<Mutex<FakeS3>>) -> String {
                 (200, "", s3.list(&query))
             } else if let Some(key) = path.strip_prefix(&format!("{BUCKET}/")) {
                 s3.gets += 1;
-                match s3.objects.get(&decode(key)) {
-                    Some((_, body)) => (200, "", body.clone()),
-                    None => (404, "", "<Error><Code>NoSuchKey</Code></Error>".to_string()),
+                let key = decode(key);
+                if s3.archived.contains(&key) {
+                    (
+                        403,
+                        "",
+                        "<Error><Code>InvalidObjectState</Code></Error>".to_string(),
+                    )
+                } else {
+                    match s3.objects.get(&key) {
+                        Some((_, body)) => (200, "", body.clone()),
+                        None => (404, "", "<Error><Code>NoSuchKey</Code></Error>".to_string()),
+                    }
                 }
             } else {
                 (400, "", String::new())
@@ -242,6 +260,7 @@ fn no_sleep() -> SyncOptions {
         max_retries: 3,
         max_backoff: Duration::from_secs(1),
         sleep: Box::new(|_| {}),
+        ..SyncOptions::default()
     }
 }
 
@@ -325,4 +344,22 @@ fn wrong_secret_is_an_auth_error_and_names_no_secret() {
         Err(SourceError::Auth(msg)) => assert!(!msg.contains("wrong"), "{msg}"),
         other => panic!("expected an auth error, got {other:?}"),
     }
+}
+
+#[test]
+fn an_archived_object_is_skipped_and_the_rest_synced() {
+    let s3 = Arc::new(Mutex::new(FakeS3::default()));
+    {
+        let mut s = s3.lock().unwrap();
+        s.put("cold.bin", "glacier");
+        s.put("warm.txt", "here");
+        s.archived.push("cold.bin".into());
+    }
+    let url = serve(s3.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut engine = SyncEngine::open(&tmp.path().join("m"), &tmp.path().join("state.db")).unwrap();
+    let mut source = S3Source::new("bucket", &url, None, transport("s3cret")).unwrap();
+    let r = engine.sync(&mut source, &no_sleep()).unwrap();
+    assert_eq!(r.created, 1, "{r:?}");
+    assert!(r.skipped[0].contains("InvalidObjectState"), "{r:?}");
 }
