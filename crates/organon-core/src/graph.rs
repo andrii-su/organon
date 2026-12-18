@@ -66,6 +66,9 @@ pub struct Graph {
     conn: Connection,
 }
 
+/// SHA-256 of zero bytes: the content hash of every empty file.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// Outcome of a `rename_entity` call.
 #[derive(Debug, PartialEq)]
 pub enum RenameOutcome {
@@ -1376,6 +1379,8 @@ impl Graph {
     // ── duplicate detection ───────────────────────────────────────────────────
 
     /// Return groups of entities that share the same non-null `content_hash`.
+    /// Empty files are left out: they all share one hash (every empty
+    /// `__init__.py` would be one "duplicate" group) and are not copies.
     pub fn exact_duplicates(&self) -> Result<Vec<DuplicateGroup>> {
         // Exclude size-based pseudo-hashes: distinct large files of equal size
         // collide on them and would be reported as false duplicates.
@@ -1383,11 +1388,12 @@ impl Graph {
         let mut stmt = self.conn.prepare(
             "SELECT content_hash FROM entities
              WHERE content_hash IS NOT NULL AND content_hash NOT LIKE ?1
+               AND content_hash != ?2
              GROUP BY content_hash HAVING COUNT(*) > 1
              ORDER BY COUNT(*) DESC",
         )?;
         let hashes: Vec<String> = stmt
-            .query_map([pseudo_hash_like], |row| row.get(0))?
+            .query_map([pseudo_hash_like.as_str(), EMPTY_SHA256], |row| row.get(0))?
             .filter_map(|r| r.ok())
             .collect();
 
@@ -1848,6 +1854,23 @@ mod tests {
         assert!(
             g.exact_duplicates().unwrap().is_empty(),
             "size-based pseudo-hashes must not count as duplicates"
+        );
+    }
+
+    #[test]
+    fn exact_duplicates_ignores_empty_files() {
+        let (g, _f) = tmp_graph();
+        // Every empty file (e.g. each `__init__.py`) has the same hash.
+        for path in ["/pkg/a/__init__.py", "/pkg/b/__init__.py"] {
+            let mut e = mk_entity(path);
+            e.content_hash = Some(EMPTY_SHA256.to_string());
+            g.upsert(&e).unwrap();
+        }
+        assert!(g.exact_duplicates().unwrap().is_empty());
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(b"")),
+            EMPTY_SHA256,
+            "the constant is the hash of empty content"
         );
     }
 
