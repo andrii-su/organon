@@ -35,7 +35,10 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 pub mod bridge;
+pub mod content;
 use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
+pub use content::FileContent;
+use content::WindowRequest;
 
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
@@ -322,13 +325,6 @@ pub struct RelationGraph {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct FileContent {
-    pub path: String,
-    pub content: String,
-    pub chars: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SearchFilesResponse {
     pub items: Vec<SearchHit>,
     #[serde(default)]
@@ -427,6 +423,20 @@ pub struct BuildContextRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PathRequest {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetFileContentRequest {
+    pub path: String,
+    /// First line to return, 1-based (default 1).
+    pub start_line: Option<usize>,
+    /// Last line to return, inclusive (default: end of file).
+    pub end_line: Option<usize>,
+    /// Character cap (default 20000, max 100000). The window ends at a whole
+    /// line; `next_start_line` says where to continue.
+    pub max_chars: Option<usize>,
+    /// Prefix lines with their number and a tab (default false).
+    pub line_numbers: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1484,18 +1494,33 @@ impl McpService {
         })
     }
 
+    /// Whole file text, up to the default character cap.
     pub fn get_file_content(&self, path: &str) -> Result<FileContent> {
+        self.get_file_window(path, WindowRequest::default())
+    }
+
+    /// A line window of a file's text. Plain UTF-8 files are read directly;
+    /// binary formats (PDF) go through the Python extractor first.
+    pub fn get_file_window(&self, path: &str, req: WindowRequest) -> Result<FileContent> {
         let path = normalize_request_path(path);
         self.ensure_in_scope(&path)?;
         if organon_core::sensitive::is_sensitive(Path::new(&path)) {
             bail!("content withheld: {path} is a sensitive file (secrets or keys)");
         }
+        if let Some(window) = content::read_text_window(Path::new(&path), req)? {
+            return Ok(window);
+        }
         let output = self.python_bridge(&serde_json::json!({
             "op": "extract_text",
             "path": path,
         }))?;
-        let result: FileContent = serde_json::from_str(&output)?;
-        Ok(result)
+        #[derive(Deserialize)]
+        struct Extracted {
+            content: String,
+        }
+        let extracted: Extracted = serde_json::from_str(&output)?;
+        content::window_from_reader(&path, extracted.content.as_bytes(), req)
+            .ok_or_else(|| anyhow::anyhow!("extracted text of {path} is not valid UTF-8"))
     }
 
     pub fn entities_resource(&self) -> Result<String> {
@@ -1997,13 +2022,21 @@ impl OrganonMcpServer {
             .map_err(|e| e.to_string())
     }
 
-    #[tool(description = "Extract text content for file.")]
+    #[tool(
+        description = "Read a file's text (PDFs are extracted), whole or as a line window: start_line/end_line (1-based, inclusive), max_chars (default 20000). If `truncated`, continue from `next_start_line`. Sensitive files are withheld."
+    )]
     async fn get_file_content(
         &self,
-        Parameters(req): Parameters<PathRequest>,
+        Parameters(req): Parameters<GetFileContentRequest>,
     ) -> Result<Json<FileContent>, String> {
+        let window = WindowRequest {
+            start_line: req.start_line.unwrap_or(1),
+            end_line: req.end_line,
+            max_chars: req.max_chars.unwrap_or(content::DEFAULT_MAX_CHARS),
+            line_numbers: req.line_numbers.unwrap_or(false),
+        };
         self.service
-            .get_file_content(&req.path)
+            .get_file_window(&req.path, window)
             .map(Json)
             .map_err(|e| e.to_string())
     }
@@ -2507,6 +2540,33 @@ mod tests {
 
         assert!(err.contains("sensitive"), "{err}");
         assert!(!err.contains("zzz"), "{err}");
+    }
+
+    #[test]
+    fn get_file_window_reads_text_line_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("big.rs");
+        let text: String = (1..=500).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&file, &text).unwrap();
+        let (svc, _graph, _db) = temp_scoped_service(root.to_str().unwrap());
+
+        let req = WindowRequest {
+            start_line: 100,
+            end_line: Some(101),
+            ..Default::default()
+        };
+        let w = svc.get_file_window(file.to_str().unwrap(), req).unwrap();
+        assert_eq!(w.content, "line 100\nline 101\n");
+        assert_eq!(w.total_lines, 500);
+
+        let capped = WindowRequest {
+            max_chars: 100,
+            ..Default::default()
+        };
+        let w = svc.get_file_window(file.to_str().unwrap(), capped).unwrap();
+        assert!(w.truncated);
+        assert_eq!(w.next_start_line, Some(w.end_line + 1));
     }
 
     fn temp_scoped_service(scope: &str) -> (McpService, Graph, NamedTempFile) {
