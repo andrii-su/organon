@@ -1070,6 +1070,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+ "unicode-normalization",
  "uuid",
  "walkdir 3.1.1",
 ]

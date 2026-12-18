@@ -22,9 +22,11 @@ sync, and wrong credentials failing as auth errors. rclone is a pinned
 release whose SHA-256 is checked before it runs; bump `PINNED_RCLONE_VERSION` and
 `PINNED_RCLONE_SHA256` together (from the release's `SHA256SUMS`).
 
-After a merged PR passes CI, Security, and Package smoke, the release coordinator
-creates a SemVer tag. Release and Docker workflows publish from that tag. The
-Release workflow verifies all four archives and checksums, downloads the Linux
+After a merged PR labelled `release` passes CI, Security, and Package smoke,
+the release coordinator creates a SemVer tag (unlabelled merges are not
+released; a manual Package smoke run with `release` checked releases `main`,
+which is also how to release a PR labelled only after its release job ran).
+Release and Docker workflows publish from that tag. The Release workflow verifies all four archives and checksums, downloads the Linux
 archive, runs its binary, and compares its version with the tag. The Docker
 workflow pulls the pushed image by digest and checks its version. Both workflows
 generate and verify build attestations. A failed publication or verification is

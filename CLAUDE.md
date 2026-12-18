@@ -34,6 +34,9 @@ Notes for agents working on this repo. Keep them short and current.
 - Branch names and PR titles are checked by `.github/workflows/repo-policy.yml`:
   `<type>/<slug>` branches and Conventional Commit titles (`type(scope): subject`).
 
+- Record changes clients can see (MCP answer fields, CLI output, config) in
+  `CHANGELOG.md`, by PR, in the same PR.
+
 ## CI and supply chain
 
 - The repo is scored by Plumber Radar (getplumber.io/radar). Radar uses its own
@@ -65,9 +68,13 @@ Notes for agents working on this repo. Keep them short and current.
   head branch and retargets PRs based on it to `main`. Before that, such PRs
   were merged into the stale base branch and never reached `main`. Stacks
   are still avoided (rule above).
-- Every merge to `main` is released automatically: the `release-merge` job in
-  `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
-  security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
+- Merging a PR labelled `release` releases it: the `release-merge` job in
+  `package-smoke.yml` runs `tools/release_merge.sh`, which skips unlabelled
+  PRs, waits for CI and security to pass, then tags `vX.Y.Z` and dispatches
+  Release and Docker. A manual "Package smoke" run with `release` checked
+  releases `main` without the label. The label is read when that job starts
+  (minutes after the merge, once the smoke jobs pass): a label added later
+  does nothing, so release with the manual run instead.
   Checkouts use `persist-credentials: false`, so any `git push` in a job must
   authenticate on its own (see the tag push in `release_merge.sh`).
 - SQLite FTS5: `bm25()` is negative (more negative = better match), and bare
