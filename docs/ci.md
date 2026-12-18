@@ -19,8 +19,8 @@ that touch the source adapters) syncs the S3 and WebDAV sources against
 `rclone serve s3` and `rclone serve webdav` on localhost with
 `tests/rclone_sources.py`: a full sync, an update/delete/create round, a no-op
 sync, and wrong credentials failing as auth errors. rclone is a pinned
-release whose SHA-256 is checked before it runs; bump `RCLONE_VERSION` and
-`RCLONE_SHA256` together (from the release's `SHA256SUMS`).
+release whose SHA-256 is checked before it runs; bump `PINNED_RCLONE_VERSION` and
+`PINNED_RCLONE_SHA256` together (from the release's `SHA256SUMS`).
 
 After a merged PR passes CI, Security, and Package smoke, the release coordinator
 creates a SemVer tag. Release and Docker workflows publish from that tag. The

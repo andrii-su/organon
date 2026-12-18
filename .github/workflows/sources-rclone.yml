@@ -21,9 +21,11 @@ permissions:
   contents: read
 
 env:
-  RCLONE_VERSION: v1.76.1
+  # Not RCLONE_*: rclone reads those variables as flags (RCLONE_VERSION
+  # would be --version).
+  PINNED_RCLONE_VERSION: v1.76.1
   # From https://downloads.rclone.org/v1.76.1/SHA256SUMS
-  RCLONE_SHA256: 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+  PINNED_RCLONE_SHA256: 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
 
 jobs:
   rclone:
@@ -56,10 +58,10 @@ jobs:
       - name: Install rclone (pinned, checksum verified)
         run: |
           set -euo pipefail
-          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
-          curl -fsSLo "$RUNNER_TEMP/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip"
-          echo "${RCLONE_SHA256}  $RUNNER_TEMP/$zip" | sha256sum -c -
-          unzip -q -j "$RUNNER_TEMP/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d "$RUNNER_TEMP/rclone"
+          zip="rclone-${PINNED_RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSLo "$RUNNER_TEMP/$zip" "https://downloads.rclone.org/${PINNED_RCLONE_VERSION}/$zip"
+          echo "${PINNED_RCLONE_SHA256}  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q -j "$RUNNER_TEMP/$zip" "rclone-${PINNED_RCLONE_VERSION}-linux-amd64/rclone" -d "$RUNNER_TEMP/rclone"
           "$RUNNER_TEMP/rclone/rclone" version
 
       - name: Sync against rclone
