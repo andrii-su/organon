@@ -276,18 +276,20 @@ fn is_ready(line: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     const READY: &str = r#"echo '{"ready": true}'"#;
 
     /// A fake worker: a shell script speaking the line protocol.
+    ///
+    /// Run through `/bin/sh` rather than executed itself: exec'ing a file
+    /// just written fails with ETXTBSY ("Text file busy") when another test
+    /// thread forks while the write handle is still open in this process.
     fn script(dir: &std::path::Path, body: &str) -> PythonInvocation {
         let path = dir.join("worker.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&path, format!("{body}\n")).unwrap();
         PythonInvocation {
-            program: path.to_string_lossy().to_string(),
-            args: vec![],
+            program: "/bin/sh".to_string(),
+            args: vec![path.to_string_lossy().to_string()],
             current_dir: None,
         }
     }

@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # Publish one patch release for a successfully tested pull request merge.
+#
+# Only merges of a pull request labelled `release` (RELEASE_LABEL) are
+# released; other merges are skipped, and the next release includes them.
+# RELEASE_FORCE=1 (the manual "release main now" run) releases without the
+# label.
 set -euo pipefail
 
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
@@ -14,6 +19,15 @@ pr="$(python3 tools/release_version.py merged-pr --sha "$GITHUB_SHA" <<< "$pulls
 if [[ -z "$pr" ]]; then
   echo "No merged main pull request for $GITHUB_SHA; skipping release."
   exit 0
+fi
+
+label="${RELEASE_LABEL:-release}"
+if [[ "${RELEASE_FORCE:-}" != 1 ]]; then
+  labelled="$(python3 tools/release_version.py has-label --sha "$GITHUB_SHA" --label "$label" <<< "$pulls")"
+  if [[ "$labelled" != yes ]]; then
+    echo "PR #$pr is not labelled '$label'; skipping release (merged changes ship with the next one)."
+    exit 0
+  fi
 fi
 
 wait_for_workflow() {

@@ -61,6 +61,12 @@ pub struct PrepareEditResponse {
     /// (likely merge conflicts), uncommitted ones first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elsewhere: Vec<ElsewhereChange>,
+
+    /// The change source this file is mirrored from, with the newest synced
+    /// revision and its author. Edit at the source: a sync replaces local
+    /// edits (keeping them as a `.conflict-*` copy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::SourceInfo>,
     /// Reasons the answer may be incomplete. Read before trusting `impact`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -198,9 +204,19 @@ impl McpService {
             self.config.agents.elsewhere_window_days,
             ELSEWHERE_BUDGET,
         );
+        let source = self
+            .mirrored_file(&path)
+            .as_ref()
+            .and_then(crate::SourceInfo::from_mirrored);
         let mut warnings = impact.warnings;
         warnings.extend(elsewhere::conflict_warning(&found));
-
+        if let Some(source) = &source {
+            warnings.push(format!(
+                "mirrored from source {} ({}): the next sync replaces local edits, \
+                 keeping them as a .conflict copy; change it at the source",
+                source.source, source.kind
+            ));
+        }
         Ok(PrepareEditResponse {
             path: self.display_path(&path),
             root: self.scope.as_ref().map(|s| s.display().to_string()),
@@ -225,6 +241,7 @@ impl McpService {
                 .take(limit)
                 .map(ElsewhereChange::from)
                 .collect(),
+            source,
             warnings,
         })
     }

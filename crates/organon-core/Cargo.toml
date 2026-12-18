@@ -16,8 +16,10 @@ anyhow = "1"
 walkdir = "3"
 rayon = "1"
 toml = "1.1"
+unicode-normalization = "0.1"
 ignore = "0.4"
 globset = "0.4"
+# Private (0700) directory for curl's header dump.
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
