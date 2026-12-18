@@ -75,7 +75,7 @@ def fake_embed(text: str) -> list[float]:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """A graph DB, a vector store and a project dir, with a fake embedding."""
-    monkeypatch.setattr(store, "embed_text", fake_embed)
+    monkeypatch.setattr(store, "embed_texts", lambda texts: [fake_embed(t) for t in texts])
     graph = tmp_path / "entities.db"
     conn = sqlite3.connect(str(graph))
     conn.execute(
@@ -160,7 +160,9 @@ def test_graph_behind_disk_does_not_reembed_twice(env, monkeypatch):
     Path(a).write_text("refund")
     _search(env, "refund")  # refreshes a.py; graph still has the old hash
     calls = []
-    monkeypatch.setattr(store, "embed_text", lambda t: calls.append(t) or fake_embed(t))
+    monkeypatch.setattr(
+        store, "embed_texts", lambda ts: calls.extend(ts) or [fake_embed(t) for t in ts]
+    )
 
     result = _search(env, "refund")
 
@@ -232,8 +234,13 @@ def test_search_by_path_with_graph_db_refreshes_seed(env):
     Path(a).write_text("refund")
 
     out = _run(
-        {"op": "search_by_path", "path": a, "limit": 3, "db_path": env["vec"],
-         "graph_db": str(env["graph"])}
+        {
+            "op": "search_by_path",
+            "path": a,
+            "limit": 3,
+            "db_path": env["vec"],
+            "graph_db": str(env["graph"]),
+        }
     )
 
     assert set(out) == {"items", "refresh"}
@@ -401,8 +408,13 @@ def test_search_by_path_drops_deleted_results(env):
     Path(b).unlink()
 
     out = _run(
-        {"op": "search_by_path", "path": a, "limit": 3, "db_path": env["vec"],
-         "graph_db": str(env["graph"])}
+        {
+            "op": "search_by_path",
+            "path": a,
+            "limit": 3,
+            "db_path": env["vec"],
+            "graph_db": str(env["graph"]),
+        }
     )
 
     assert set(out) == {"items", "refresh"}

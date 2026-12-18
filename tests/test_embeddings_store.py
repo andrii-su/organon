@@ -60,15 +60,19 @@ def test_where_equals_escapes_quotes_and_rejects_unknown_column():
 def test_index_file_builds_escaped_predicates(monkeypatch):
     table = FakeTable()
     monkeypatch.setattr(store, "_get_table", lambda _db_path: table)
-    monkeypatch.setattr(store, "embed_text", lambda _text: [0.0] * store.EMBED_DIM)
+    monkeypatch.setattr(
+        store, "embed_texts", lambda texts: [[0.0] * store.EMBED_DIM for _ in texts]
+    )
 
     path = "/tmp/a' OR path != '' --.rs"
     content_hash = "hash' OR content_hash != '' --"
     store.index_file(path, "content", content_hash, db_path="unused")
 
     assert table.filters == [
-        (f"{store._where_equals('path', path)} AND "
-        f"{store._where_equals('content_hash', content_hash)}")
+        (
+            f"{store._where_equals('path', path)} AND "
+            f"{store._where_equals('content_hash', content_hash)}"
+        )
     ]
     assert table.deletes == [store._where_equals("path", path)]
     assert table.added[0]["path"] == path
@@ -80,8 +84,8 @@ def test_index_file_skips_exact_existing_path_and_hash(monkeypatch):
     monkeypatch.setattr(store, "_get_table", lambda _db_path: table)
     monkeypatch.setattr(
         store,
-        "embed_text",
-        lambda _text: pytest.fail("existing index entry should not be re-embedded"),
+        "embed_texts",
+        lambda _texts: pytest.fail("existing index entry should not be re-embedded"),
     )
 
     store.index_file("/tmp/repeat.rs", "content", "same-hash", db_path="unused")
@@ -176,7 +180,9 @@ def test_get_all_entries_dedupes_by_path_keeping_newest(tmp_path):
 
 def test_search_by_path_dedupes_and_excludes_seed(tmp_path):
     vec = tmp_path / "vec"
-    _seed_rows(vec, [("/seed.py", "s", 1), ("/a.py", "old", 1), ("/a.py", "new", 2), ("/b.py", "b", 1)])
+    _seed_rows(
+        vec, [("/seed.py", "s", 1), ("/a.py", "old", 1), ("/a.py", "new", 2), ("/b.py", "b", 1)]
+    )
 
     rows = store.search_by_path("/seed.py", limit=10, db_path=str(vec))
 
@@ -190,7 +196,7 @@ def test_index_file_never_stores_sensitive_files(monkeypatch):
     table = FakeTable()
     monkeypatch.setattr(store, "_get_table", lambda _db_path: table)
     monkeypatch.setattr(
-        store, "embed_text", lambda _text: pytest.fail("sensitive file must not be embedded")
+        store, "embed_texts", lambda _texts: pytest.fail("sensitive file must not be embedded")
     )
 
     store.index_file("/repo/prod.env", "API_KEY=zzz", "h", db_path="unused")

@@ -27,6 +27,7 @@ pytestmark = pytest.mark.skipif(
 
 # ── embed_text ────────────────────────────────────────────────────────────────
 
+
 def test_embed_returns_vector():
     vec = embed_text("hello world")
     assert isinstance(vec, list)
@@ -53,13 +54,14 @@ def test_same_text_produces_same_vector():
 
 # ── index_file + search ────────────────────────────────────────────────────────
 
+
 @pytest.fixture
 def tmp_db(tmp_path):
     return str(tmp_path / "vectors")
 
 
 def test_index_and_search(tmp_db):
-    index_file("/tmp/rust.rs",   "Rust entity graph SQLite",  "hash_rust",   db_path=tmp_db)
+    index_file("/tmp/rust.rs", "Rust entity graph SQLite", "hash_rust", db_path=tmp_db)
     index_file("/tmp/python.py", "Python embeddings lancedb", "hash_python", db_path=tmp_db)
 
     results = search("Rust SQLite database", limit=2, db_path=tmp_db)
@@ -69,8 +71,18 @@ def test_index_and_search(tmp_db):
 
 
 def test_search_ranks_by_relevance(tmp_db):
-    index_file("/tmp/lifecycle.rs", "lifecycle born active dormant archived dead state machine", "h1", db_path=tmp_db)
-    index_file("/tmp/watcher.rs",   "file system watcher notify events create modify delete",   "h2", db_path=tmp_db)
+    index_file(
+        "/tmp/lifecycle.rs",
+        "lifecycle born active dormant archived dead state machine",
+        "h1",
+        db_path=tmp_db,
+    )
+    index_file(
+        "/tmp/watcher.rs",
+        "file system watcher notify events create modify delete",
+        "h2",
+        db_path=tmp_db,
+    )
 
     results = search("dormant archived lifecycle transitions", limit=2, db_path=tmp_db)
     assert results[0]["path"] == "/tmp/lifecycle.rs"
@@ -113,10 +125,11 @@ def test_get_indexed_hashes_empty(tmp_db):
 
 # ── path_prefix filter ────────────────────────────────────────────────────────
 
+
 def test_search_with_prefix_filters(tmp_db):
-    index_file("/src/core/graph.rs",   "SQLite graph entity upsert",    "h_core",   db_path=tmp_db)
-    index_file("/src/ai/indexer.py",   "Python indexer embeddings",     "h_ai",     db_path=tmp_db)
-    index_file("/src/core/scanner.rs", "file scanner walkdir parallel", "h_scanner",db_path=tmp_db)
+    index_file("/src/core/graph.rs", "SQLite graph entity upsert", "h_core", db_path=tmp_db)
+    index_file("/src/ai/indexer.py", "Python indexer embeddings", "h_ai", db_path=tmp_db)
+    index_file("/src/core/scanner.rs", "file scanner walkdir parallel", "h_scanner", db_path=tmp_db)
 
     results = search("graph entity SQLite", limit=10, db_path=tmp_db, path_prefix="/src/core/")
     paths = [r["path"] for r in results]
@@ -132,6 +145,7 @@ def test_search_with_nonmatching_prefix_returns_empty(tmp_db):
 
 
 # ── path/hash escaping ────────────────────────────────────────────────────────
+
 
 def test_index_file_with_quotes_in_path(tmp_db):
     """Paths containing single quotes must not break the lancedb where clause."""
@@ -158,7 +172,7 @@ def test_index_file_with_quotes_in_hash(tmp_db, monkeypatch):
     assert results[0]["path"] == path
 
     monkeypatch.setattr(
-        "ai.embeddings.store.embed_text",
-        lambda _text: pytest.fail("unchanged quoted hash should skip re-embedding"),
+        "ai.embeddings.store.embed_texts",
+        lambda _texts: pytest.fail("unchanged quoted hash should skip re-embedding"),
     )
     index_file(path, "content", "hash'with'quotes", db_path=tmp_db)
