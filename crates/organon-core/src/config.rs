@@ -195,6 +195,9 @@ pub struct OrgConfig {
     pub indexer: IndexerConfig,
     pub server: ServerConfig,
     pub agents: AgentsConfig,
+    /// Change sources mirrored by `organon source sync` (`[[sources]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<crate::sources::SourceConfig>,
 }
 
 impl OrgConfig {

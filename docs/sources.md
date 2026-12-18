@@ -60,13 +60,67 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
 - **Writes are atomic**: a temporary file in the same directory, then rename,
   so the watcher never indexes half a file.
 
+## Usage
+
+```toml
+# ~/.organon/config.toml
+[[sources]]
+name = "upstream"            # letters, digits, - and _
+kind = "git"
+repo = "/home/me/code/project"
+rev = "origin/main"          # default HEAD
+fetch = "origin"             # optional: git fetch before each sync
+
+[[sources]]
+name = "notes"
+kind = "webdav"
+url = "https://cloud.example.com/remote.php/dav/files/me/notes/"
+user = "me"
+password_env = "ORGANON_NOTES_PASSWORD"   # app password, read from the environment
+# mirror = "/abs/path"       # default ~/.organon/sources/<name>/files
+sync_interval_secs = 300     # optional (at least 60): `organon watch` keeps it in sync
+
+[[sources]]
+name = "reports"
+kind = "s3"
+url = "https://my-bucket.s3.eu-central-1.amazonaws.com"   # or https://minio.local:9000/my-bucket
+prefix = "reports/"          # optional
+region = "eu-central-1"      # default us-east-1; "auto" for Cloudflare R2
+access_key_env = "ORGANON_S3_KEY_ID"
+secret_key_env = "ORGANON_S3_SECRET"
+```
+
+```bash
+organon source list
+organon source sync            # all sources; or: organon source sync notes --json
+organon watch ~/.organon/sources/notes/files   # index a mirror like any directory
+```
+
+WebDAV and S3 sources need `curl` on `PATH`; S3 needs a curl with
+`--aws-sigv4` (tested with 7.88; an older curl fails with an unknown-option
+error rather than sending the keys unsigned). A sync that fails for one source
+still syncs the others and exits non-zero.
+
+In a full listing (WebDAV, S3), an object that cannot be downloaded or written
+(an archived S3 object, a key denied by policy, a file where a directory must
+go) is reported under `skipped` and retried next time; the rest is synced.
+Objects larger than 100 MiB are skipped. Credential and rate-limit errors
+stop the sync, as does any error in a delta (git), whose cursor must not move
+past a change that was not applied.
+
+With `sync_interval_secs`, `organon watch` syncs the source itself: once
+before its initial scan, then every interval. It only syncs sources whose
+mirror is inside a directory it watches (others are listed and skipped), so
+each sync is indexed and one watcher owns each source. A failed sync is logged
+and retried on the next tick.
+
 ## Providers
 
 | Source | Change feed | Cursor | Version | Identity | Status |
 |---|---|---|---|---|---|
-| Git repository / remote | `git diff --name-status -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | planned next |
-| WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | planned next |
-| S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | plan |
+| Git repository / remote | `git diff --raw -z -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | `GitSource` |
+| WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | `WebDavSource` (snapshot walk) |
+| S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | `S3Source` (snapshot listing, SigV4 via curl) |
 | Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
 | Dropbox | `list_folder` + `list_folder/continue`, `longpoll` for push | cursor | `rev` / `content_hash` | path (`id:` for stable id) | plan |
 | OneDrive / SharePoint | Graph `delta` | `@odata.deltaLink` | `cTag` / `eTag` | item id | plan |
@@ -74,15 +128,24 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
 
 Notes per provider, from their docs:
 
-- **Git.** The cursor is the last synced commit. `git diff -M -z` gives adds,
-  modifications, deletes and renames between two commits; `git show
-  <rev>:<path>` fetches bytes. A force-pushed remote can make the cursor
-  unreachable: treat a failed diff as `CursorExpired`.
+- **Git.** The cursor is the last synced commit. `git diff --raw -z -M`
+  gives adds, modifications, deletes and renames between two commits, with
+  blob ids; `git cat-file blob <id>` fetches bytes. A force-pushed remote can
+  make the cursor unreachable: `git cat-file -e <cursor>^{commit}` failing
+  means `CursorExpired`, and the engine takes a fresh snapshot. Deletes are
+  applied before renames and writes, so a directory replaced by a file
+  syncs. git runs with prompts off (`GIT_TERMINAL_PROMPT=0`, ssh
+  `BatchMode=yes`): missing credentials fail as an auth error instead of
+  hanging. Known limits: one `git cat-file` process per changed file, and
+  non-UTF-8 path names are mirrored lossily.
 - **WebDAV / Nextcloud.** `PROPFIND` with `Depth: 1` per collection (many
   servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
   `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
   across renames). Collection ETags change when anything below changes, so an
-  unchanged collection ETag lets the walk skip that subtree. RFC 6578
+  unchanged collection ETag lets the walk skip that subtree. `WebDavSource`
+  keeps the root ETag in its cursor on servers that report `oc:fileid`
+  (Nextcloud, ownCloud): an unchanged root ends the sync after one request;
+  other servers are walked every time. RFC 6578
   `sync-collection` gives real deltas where the server supports it; it
   reports removed members as 404 and truncation as 507.
   ([RFC 6578](https://www.rfc-editor.org/rfc/rfc6578.html),
@@ -95,6 +158,25 @@ Notes per provider, from their docs:
   ([ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html),
   [ETag](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html),
   [events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html))
+  `S3Source` signs with `curl --aws-sigv4 aws:amz:<region>:s3` (keys on curl's
+  stdin), so AWS, MinIO, R2 (`region = "auto"`), B2 and Wasabi work with the
+  bucket URL in either style. Directory placeholder keys (`dir/`) are skipped.
+  Objects in Glacier or Deep Archive fail with `InvalidObjectState` until
+  restored and show up as skipped; a mirrored copy stays in place.
+  Temporary STS credentials (session tokens) are not supported yet.
+  ([curl --aws-sigv4](https://curl.se/docs/manpage.html#--aws-sigv4))
+  Checked against a real SigV4 server, `rclone serve s3` (rclone v1.76.1;
+  MinIO no longer ships binaries):
+
+  ```bash
+  rclone serve s3 --addr 127.0.0.1:9123 --auth-key KEY,SECRET \
+    --dir-cache-time 0s ./data        # ./data/<bucket>/...
+  # [[sources]] kind = "s3", url = "http://127.0.0.1:9123/<bucket>"
+  ```
+
+  Results: a key with spaces and `+`; 1,103 keys in two pages; updates and
+  deletes; a no-op sync; `prefix`; a wrong secret giving
+  `authentication failed: HTTP 403 SignatureDoesNotMatch`.
 - **Google Drive.** Start from `changes.getStartPageToken`, page
   `changes.list` with `nextPageToken`, store `newStartPageToken` from the last
   page. 403 `userRateLimitExceeded` / `rateLimitExceeded` and 429 mean back off.
@@ -115,14 +197,16 @@ Notes per provider, from their docs:
 ## Roadmap
 
 1. Engine, trait and state (this change).
-2. Git adapter: mirror a branch or remote without checking it out.
-3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server.
-4. `[[sources]]` config and `organon source sync <name>`; `organon watch`
-   syncs configured sources on an interval.
+2. Git adapter: mirror a branch or remote without checking it out (done).
+3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server (done).
+   An unchanged Nextcloud root ends a sync after one request (done). Next:
+   skip unchanged subtrees (needs the previous listing); RFC 6578 deltas.
+4. `[[sources]]` config and `organon source sync <name>` (done);
+   `organon watch` syncs sources with `sync_interval_secs` (done).
 5. Change history from sources: record the remote author and commit/revision
    with each event, so `prepare_edit` can say who changed a synced file.
-6. S3, Drive, Dropbox and OneDrive adapters behind the same trait, each with
-   a fake HTTP server in tests and no real keys.
+6. S3-compatible adapter (done). Drive, Dropbox and OneDrive adapters behind
+   the same trait, each with a fake HTTP server in tests and no real keys.
 
 Open question for the owner: should agent writes to a mirror ever be pushed
 back to the source? This design is read-only (the source wins) because a
