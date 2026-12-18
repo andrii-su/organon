@@ -27,6 +27,7 @@ Independent, each from `main`:
 - #264 perf(mcp): compact `build_context` relations and history (−30% bytes).
 - #266 perf(watch): skip the startup scan when reconcile succeeded.
   10.5k files, warm start 20.3 s → 0.93 s (debug build).
+- #267 feat(mcp): paginate `get_impact` (limit 50, offset, `has_more`).
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -39,9 +40,13 @@ Stacks (merge the base first; GitHub retargets the next PR to `main`):
   identity by remote key, conflict copies, rate-limit backoff)
   - #259 feat(sources): git adapter
   - #260 feat(sources): WebDAV/Nextcloud adapter over `curl`
+    - #269 perf(sources): unchanged Nextcloud root ends a sync after one
+      PROPFIND (4 → 1 requests in the test tree)
     - #261 feat(cli): `[[sources]]` config, `organon source list|sync`
       (also merges #259)
       - #265 feat(watch): `sync_interval_secs`, the watcher syncs sources
+      - #268 feat(sources): S3-compatible adapter (SigV4 via curl); the
+        engine skips single bad objects in full listings (from review)
 
 CI (`ci.yml`) runs only on PRs to `main`, so stacked PRs show only the
 repo-policy checks until their base merges. Their Rust tests were run locally
@@ -53,12 +58,19 @@ repo-policy checks until their base merges. Their Rust tests were run locally
    batch upserts (measure with a release build, in CI if needed).
 2. Source authors/revisions in history, so `prepare_edit` can say who changed
    a synced file.
-3. S3 / Drive / Dropbox / OneDrive adapters (plan in docs/sources.md); S3 can
-   sign with `curl --aws-sigv4`, keeping keys out of argv like WebDAV does.
-4. WebDAV: skip unchanged collections by ETag (needs the previous listing in
-   source state); RFC 6578 deltas where the server supports them.
+3. Drive / Dropbox / OneDrive adapters (plan in docs/sources.md): each needs
+   OAuth token refresh; a token-file helper shared by the three is the first
+   step. S3 with temporary STS credentials (session token header).
+4. WebDAV: skip unchanged subtrees (needs the previous listing in source
+   state); RFC 6578 deltas where the server supports them.
+5. Run the S3 adapter once against a real MinIO in CI (service container),
+   since the signature itself is only checked by curl.
 
 ### Open questions (owner)
+
+- `[search].default_mode` is `vector`. Agents mostly search for identifiers,
+  where FTS is exact and fast (9 ms vs ~100 ms warm hybrid). Recommendation:
+  make MCP `search_files` default to `hybrid`, keep the CLI default.
 
 - Should agent edits in a source mirror ever be pushed back? The design is
   read-only (the source wins, local edits kept as `.conflict-*` copies).
