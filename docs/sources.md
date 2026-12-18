@@ -165,6 +165,7 @@ Notes per provider, from their docs:
   restored and show up as skipped; a mirrored copy stays in place.
   Temporary STS credentials (session tokens) are not supported yet.
   ([curl --aws-sigv4](https://curl.se/docs/manpage.html#--aws-sigv4))
+  CI repeats this weekly (`sources-rclone.yml`, `tests/rclone_sources.py`).
   Checked against a real SigV4 server, `rclone serve s3` (rclone v1.76.1;
   MinIO no longer ships binaries):
 

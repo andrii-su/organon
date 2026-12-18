@@ -1,0 +1,66 @@
+name: Sources against rclone
+
+# Syncs the S3 and WebDAV change sources against real servers: `rclone serve
+# s3` (real SigV4) and `rclone serve webdav` on localhost. The adapters' unit
+# tests use fake servers; this checks the wire protocol. rclone is a pinned
+# release, verified by SHA-256 before it runs.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/organon-core/src/sources/**"
+      - "crates/organon-cli/src/source_cmd.rs"
+      - "tests/rclone_sources.py"
+      - ".github/workflows/sources-rclone.yml"
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RCLONE_VERSION: v1.76.1
+  # From https://downloads.rclone.org/v1.76.1/SHA256SUMS
+  RCLONE_SHA256: 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+
+jobs:
+  rclone:
+    name: S3 and WebDAV against rclone
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        # rustup ships with GitHub-hosted runners (see ci.yml).
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: cargo build
+        run: cargo build --locked -p organon-cli
+
+      - name: Install rclone (pinned, checksum verified)
+        run: |
+          set -euo pipefail
+          zip="rclone-${RCLONE_VERSION}-linux-amd64.zip"
+          curl -fsSLo "$RUNNER_TEMP/$zip" "https://downloads.rclone.org/${RCLONE_VERSION}/$zip"
+          echo "${RCLONE_SHA256}  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q -j "$RUNNER_TEMP/$zip" "rclone-${RCLONE_VERSION}-linux-amd64/rclone" -d "$RUNNER_TEMP/rclone"
+          "$RUNNER_TEMP/rclone/rclone" version
+
+      - name: Sync against rclone
+        run: python3 tests/rclone_sources.py target/debug/organon "$RUNNER_TEMP/rclone/rclone"

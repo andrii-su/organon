@@ -14,6 +14,14 @@ changes remain recordable. The filesystem query contract uses a small local
 fixture and checks FTS search, route candidates, context, impact, and history
 through MCP without downloading an embedding model.
 
+"Sources against rclone" (`sources-rclone.yml`, weekly, by hand, and on PRs
+that touch the source adapters) syncs the S3 and WebDAV sources against
+`rclone serve s3` and `rclone serve webdav` on localhost with
+`tests/rclone_sources.py`: a full sync, an update/delete/create round, a no-op
+sync, and wrong credentials failing as auth errors. rclone is a pinned
+release whose SHA-256 is checked before it runs; bump `RCLONE_VERSION` and
+`RCLONE_SHA256` together (from the release's `SHA256SUMS`).
+
 After a merged PR passes CI, Security, and Package smoke, the release coordinator
 creates a SemVer tag. Release and Docker workflows publish from that tag. The
 Release workflow verifies all four archives and checksums, downloads the Linux
