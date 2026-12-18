@@ -113,9 +113,11 @@ Prebuilt binaries for macOS and Linux are attached to each
 lifecycle, history, and impact tools run from the binary alone; semantic vector
 search needs the Python layer).
 
-Each pull request merged into `main` receives a SemVer patch release after CI
-and package smoke checks pass. The release tag points to a version-synchronized
-commit based on that merge; GitHub Releases and the Docker image are published
+A pull request labelled `release` gets a SemVer patch release when it is merged
+into `main` and CI and package smoke checks pass; merges without the label ship
+with the next release. To release `main` without a labelled merge, run the
+"Package smoke" workflow by hand with `release` checked. The release tag
+points to a version-synchronized commit based on that merge; GitHub Releases and the Docker image are published
 from the tag. Direct pushes to `main` do not create releases.
 The published binaries and image are checked against that tag and include
 verifiable build attestations; see [CI and release checks](docs/ci.md).

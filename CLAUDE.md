@@ -59,9 +59,11 @@ Notes for agents working on this repo. Keep them short and current.
   Tests that check one budget must lift the other, or they fail on slow runners.
 - `delete_branch_on_merge` is off: after a stack's base PR merges, change
   the next PR's base to `main` by hand (`gh pr edit N --base main`).
-- Every merge to `main` is released automatically: the `release-merge` job in
-  `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
-  security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
+- Merging a PR labelled `release` releases it: the `release-merge` job in
+  `package-smoke.yml` runs `tools/release_merge.sh`, which skips unlabelled
+  PRs, waits for CI and security to pass, then tags `vX.Y.Z` and dispatches
+  Release and Docker. A manual "Package smoke" run with `release` checked
+  releases `main` without the label.
   Checkouts use `persist-credentials: false`, so any `git push` in a job must
   authenticate on its own (see the tag push in `release_merge.sh`).
 - SQLite FTS5: `bm25()` is negative (more negative = better match), and bare
