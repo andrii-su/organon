@@ -9,8 +9,7 @@
    "baseline": ["grep -rln 'bm25' crates ai --include=*.rs --include=*.py"],
    "expect": ["crates/organon-core/src/graph.rs"],
    "max_chars": 1600,
-   "max_ms": 1500,
-   "xfail": "full-text search ANDs the words (fixed by #284)"},
+   "max_ms": 1500},
   {"id": "U2",
    "question": "What breaks if I change ai/freshness.py?",
    "organon": [{"name": "get_impact", "arguments": {"path": "ai/freshness.py", "limit": 10}}],
@@ -32,8 +31,7 @@
    "baseline": ["grep -rn -i 'budget' ai --include=*.py"],
    "expect": ["ai/freshness.py"],
    "max_chars": 4800,
-   "max_ms": 2500,
-   "xfail": "a hyphen in the query is FTS5 syntax: 'no such column' (fixed by #284)"},
+   "max_ms": 2500},
   {"id": "U8",
    "question": "What changed since I last looked?",
    "organon": [{"name": "query_history_events", "arguments": {"since": 0, "limit": 20}}],
@@ -49,7 +47,8 @@
    "expect": ["re:\\d+:\\s*pub\\(crate\\) fn impact_risk_level", "re:\\d+:\\s*let risk_level = match total"],
    "max_chars": 3000,
    "max_ms": 1500,
-   "xfail": "search_files returns paths only (ask A), and FTS stores the first 4,000 chars per file (#284)"},
+   "xfail": "search_files returns paths only (ask A)",
+   "xfail_checks": ["recall"]},
   {"id": "T2",
    "question": "Which non-test modules depend on ai/common/sensitive.py?",
    "organon": [{"name": "get_impact", "arguments": {"path": "ai/common/sensitive.py", "limit": 20}}],
@@ -73,7 +72,8 @@
    "expect": ["ai/common/sensitive.py", "crates/organon-core/src/sensitive.rs", "tests/fixtures/sensitive_cases.txt", "re:\\d+:\\s*\"\\*\\.pem\","],
    "max_chars": 3000,
    "max_ms": 1500,
-   "xfail": "search_files returns paths only (ask A)"},
+   "xfail": "search_files returns paths only (ask A)",
+   "xfail_checks": ["recall"]},
   {"id": "C",
    "question": "Read the MCP get_impact function",
    "organon": [{"name": "get_file_content", "arguments": {"path": "crates/organon-mcp/src/lib.rs", "symbol": "get_impact"}}],
@@ -88,6 +88,7 @@
    "expect": ["reasons"],
    "max_chars": 4000,
    "max_ms": 5000,
-   "xfail": "explanations carry 500-char previews and 19-digit scores (ask D)"}
+   "xfail": "explanations carry 500-char previews and 19-digit scores (ask D)",
+   "xfail_checks": ["chars"]}
  ]
 }
