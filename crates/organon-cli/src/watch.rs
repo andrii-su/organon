@@ -100,11 +100,16 @@ pub(crate) fn cmd_watch(
     // deleted in the meantime, which the upsert-only scan never does.
     // An empty DB (first start) has nothing to repair; the scan indexes it.
     let has_entities = graph.lock_recover().entity_count().unwrap_or(0) > 0;
-    // A successful reconcile leaves the root as fresh as a full scan would
-    // (it re-reads every new or size/mtime-changed file), so the scan skips
-    // it instead of hashing every file again. With git timestamps the
-    // stored mtime is not the disk mtime and reconcile only sees size
-    // changes, so those roots are always scanned.
+    // Reconcile re-reads new, deleted, size/mtime-changed and unhashed files
+    // and records newer access times, so after a clean reconcile the scan
+    // would only re-hash unchanged files. It is skipped unless:
+    // - this version has not fully scanned the root yet (the first start
+    //   after an upgrade scans once, which also runs backfills such as text
+    //   snapshots for files indexed by older versions);
+    // - git timestamps are on (the stored mtime is a commit time, so
+    //   reconcile only sees size changes).
+    // A same-size edit within the same second as the stored mtime is
+    // invisible to reconcile; it is picked up by the next scan or change.
     let mut reconciled = vec![false; watch_roots.len()];
     for (i, root) in watch_roots.iter().enumerate().filter(|_| has_entities) {
         match organon_core::freshness::reconcile(
@@ -124,7 +129,15 @@ pub(crate) fn cmd_watch(
                         s.removed
                     );
                 }
-                reconciled[i] = s.errors == 0 && !config.watch.use_git_timestamps;
+                let root_key = root.path.to_string_lossy();
+                let scanned_by_this_version = graph
+                    .lock_recover()
+                    .scan_mark(&root_key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == env!("CARGO_PKG_VERSION"));
+                reconciled[i] =
+                    s.errors == 0 && !config.watch.use_git_timestamps && scanned_by_this_version;
             }
             Err(e) => eprintln!("warning: reconcile failed for {}: {e}", root.path.display()),
         }
@@ -150,6 +163,15 @@ pub(crate) fn cmd_watch(
         stats.indexed += root_stats.indexed;
         stats.skipped += root_stats.skipped;
         stats.errors += root_stats.errors;
+        if let Err(e) = graph
+            .lock_recover()
+            .set_scan_mark(&root.path.to_string_lossy(), env!("CARGO_PKG_VERSION"))
+        {
+            eprintln!(
+                "warning: could not record the scan of {}: {e}",
+                root.path.display()
+            );
+        }
     }
     let up_to_date = reconciled.iter().filter(|done| **done).count();
     if up_to_date < watch_roots.len() {
