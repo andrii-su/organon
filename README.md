@@ -310,6 +310,10 @@ organon clean --dry-run
 organon archive --dry-run
 organon export --format json | csv | dot
 
+# ── Change sources (git refs, WebDAV/Nextcloud) ────────────────
+organon source list
+organon source sync [name]                 # mirror [[sources]] from config.toml
+
 # ── Config, queries, workspaces ───────────────────────────────
 organon init
 organon query save stale-rs --state dormant --ext rs
