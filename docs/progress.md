@@ -336,3 +336,25 @@ live run after A–C merge.
   the source's `state.db` (about 100 B per file), behind a new
   `ChangeSource` state hook. Waiting for your OK before changing the
   trait.
+
+### Owner review of the PRs (2026-12-18), in order
+
+The A/B/C search work (#298, #299) is paused until items 1–4 are done.
+
+| # | Item | Where | Status |
+|---|---|---|---|
+| 1 | Mass delete from an empty or partial listing; WebDAV hrefs compared raw | #304 (new) | Done: a guard holds the deletes (empty listing, or more than `max_delete_percent`, default 50, of ≥10 files), keeps the old cursor; `source status`, `--allow-mass-delete`; WebDAV compares decoded NFC paths |
+| 2 | Bench: U1/U7 xfails; regressions hidden as "known" | #296 | Done: xfails removed; `xfail_checks` per task, any other failing check is `REGRESSION`. D's xfail is removed by #294 |
+| 3 | #292 elsewhere: macOS path, budget, parallel, docs | #292 | Done: symlinked root, file and new-directory cases; budget after repo-wide calls; 8 parallel status checks |
+| 4 | #294: description, saved queries, CHANGELOG | #294 | Done: both sentences kept; `run_saved_query` hits compacted; new `CHANGELOG.md` records the contract change |
+| 5 | #287: CLAUDE.md paragraphs, label after merge | #287 | Done: both kept; a label added after the merge needs a manual run (documented) |
+| 6 | #285 follow-ups: http Basic auth, `curl -q`, sync lock, `--max-filesize`, private temp dir, case-insensitive collisions | — | Next |
+| 7 | `is_likely_test_path` too broad | — | Pending |
+| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | — | Pending |
+| 9 | Bench fairness: grep baselines contain the answer | — | Pending |
+
+Merge notes: #296 and #294 both edit task D in `bench/tasks/organon.json`;
+whichever merges second needs a one-line merge (drop D's `xfail` and
+`xfail_checks`). #298 and #299 need the same after #296 (their tasks lose
+`xfail_checks` with the `xfail`). #304 and #302 touch the sync engine; #302
+gets a merge after #304.
