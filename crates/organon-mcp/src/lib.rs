@@ -2409,6 +2409,8 @@ impl OrganonMcpServer {
 impl ServerHandler for OrganonMcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
+        // The default names the rmcp crate and its version (`rmcp 3.x`).
+        info.server_info = Implementation::new("organon", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(
             "Local semantic filesystem graph. Tools return structured JSON objects. Resources expose entity lists."
                 .into(),
@@ -3617,6 +3619,8 @@ mod tests {
         let server = OrganonMcpServer::new(McpService::default());
         let info = server.get_info();
         assert!(info.capabilities.resources.is_some());
+        assert_eq!(info.server_info.name, "organon");
+        assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
