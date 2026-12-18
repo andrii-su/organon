@@ -1122,7 +1122,9 @@ impl Graph {
         Ok(changed)
     }
 
-    /// Full-text search. Returns (path, rank) pairs sorted by relevance.
+    /// Full-text search. Returns (path, rank) pairs sorted by relevance; the
+    /// rank is SQLite's `bm25()`, negative, lower is better (see
+    /// [`fts_relevance`]).
     pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
         let sanitized = query
             .chars()
@@ -1477,6 +1479,14 @@ fn capture_text(entity: &Entity) -> Option<String> {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// Map an FTS5 `bm25()` rank to a relevance in `[0, 1)`, higher is better.
+/// `bm25()` is negative with better matches more negative, so clamping it at
+/// zero (as an older formula did) scored every hit the same.
+pub fn fts_relevance(rank: f64) -> f64 {
+    let strength = (-rank).max(0.0);
+    strength / (1.0 + strength)
 }
 
 fn text_change(before: &str, after: &str) -> TextChange {
