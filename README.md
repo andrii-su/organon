@@ -111,7 +111,10 @@ uv sync                 # Python AI layer (fastembed, lancedb, ...)
 Prebuilt binaries for macOS and Linux are attached to each
 [GitHub Release](https://github.com/andrii-su/organon/releases) (the graph,
 lifecycle, history, and impact tools run from the binary alone; semantic vector
-search needs the Python layer).
+search needs the Python layer; without it, searches use the full-text index and
+say so in `warnings`, and that index is built by the Python indexer, so a
+binary-only install searches only an index made elsewhere, e.g. by an indexer
+sidecar).
 
 Each pull request merged into `main` receives a SemVer patch release after CI
 and package smoke checks pass. The release tag points to a version-synchronized
@@ -314,6 +317,10 @@ organon clean --dry-run
 organon archive --dry-run
 organon export --format json | csv | dot
 
+# ── Change sources (git refs, WebDAV/Nextcloud, S3) ────────────────
+organon source list
+organon source sync [name]                 # mirror [[sources]] from config.toml
+
 # ── Config, queries, workspaces ───────────────────────────────
 organon init
 organon query save stale-rs --state dormant --ext rs
@@ -434,6 +441,7 @@ The Rust CLI and MCP server invoke Python via `uv run --no-dev --project <organo
 - [docs/agent-usage.md](./docs/agent-usage.md) — how agents use Organon
 - [docs/claude-desktop.md](./docs/claude-desktop.md) — Claude Desktop setup
 - [docs/cursor.md](./docs/cursor.md) — Cursor setup
+- [docs/paseo.md](./docs/paseo.md) — MCP server for agents in the homelab Paseo pod
 - [docs/marketplaces.md](./docs/marketplaces.md) — distribution & marketplace status
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — contributor workflow
 - [Issues](https://github.com/andrii-su/organon/issues) — bugs, features, questions

@@ -1,0 +1,329 @@
+"""Agent benchmark: organon MCP calls vs a grep/git baseline, per use case.
+
+Usage:
+    uv run python tools/agent_bench.py <organon-binary> <repo> <tasks.json>
+        [--repeat N] [--json out.json] [--no-check] [--index]
+
+`tasks.json` (see bench/tasks/) describes one repository:
+
+    {"repo": "name", "tasks": [{
+        "id": "U2", "question": "What breaks if I change signer.py?",
+        "organon": [{"name": "get_impact", "arguments": {"path": "..."}}],
+        "baseline": ["grep -rl 'from .signer' src tests"],
+        "expect": ["src/itsdangerous/timed.py"],
+        "max_chars": 1600, "max_ms": 2000,
+        "match": "item_paths",
+        "xfail": "optional: why this task is known to fail"}]}
+
+For each task the organon calls run in one MCP session (as an agent would:
+warm-up round first, then the median of `--repeat` rounds) and the baseline
+shell commands run in the repository. Both report the text an agent would
+read (characters; ~4 per token), wall time, and recall: the share of `expect`
+strings found in the output. With `"match": "item_paths"` (for search and
+context tools) organon's recall counts only the `items[].path` values of its
+responses, so a path quoted in a snippet or a relation is not a hit. The
+repository must already be indexed (with `ORGANON_HOME` pointing at that
+index), or pass `--index`.
+
+Checks (exit 1 unless --no-check): organon recall must be complete, and
+organon characters and time must stay within the task's `max_chars` and
+`max_ms`. These are regression thresholds, not claims that organon beats the
+baseline on every task; the table shows both side by side. A task with
+`xfail` (a known bug, with the PR that fixes it) is reported but does not
+fail the run; once it passes, the run fails until the `xfail` is removed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.mcp_cost import Session, text_bytes
+
+
+@dataclass
+class Measure:
+    """What one side (organon or baseline) cost and found for a task."""
+
+    calls: int
+    #: Characters of text the agent reads (every one is re-sent on each
+    #: later turn of its conversation).
+    chars: int
+    ms: float
+    recall: float
+    errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Result:
+    """One task: both sides and the threshold failures, if any."""
+
+    id: str
+    question: str
+    organon: Measure
+    baseline: Measure
+    failures: list[str]
+    xfail: str | None = None
+
+    @property
+    def status(self) -> str:
+        """`ok`, `FAIL: ...`, `known: ...` (xfail) or `XPASS: ...`."""
+        if self.xfail is None:
+            return "ok" if not self.failures else "FAIL: " + "; ".join(self.failures)
+        if self.failures:
+            return f"known: {self.xfail} ({'; '.join(self.failures)})"
+        return f"XPASS: passes now, remove its xfail ({self.xfail})"
+
+    @property
+    def failed(self) -> bool:
+        """Whether this task fails the run (a failure, or an unexpected pass)."""
+        return bool(self.failures) != (self.xfail is not None)
+
+
+def found(item: str, text: str) -> bool:
+    """Whether an expected item occurs in `text`: a plain substring, or a
+    regular expression (multi-line) when it starts with `re:`."""
+    if item.startswith("re:"):
+        return re.search(item[3:], text, re.MULTILINE) is not None
+    return item in text
+
+
+def recall(text: str, expect: list[str]) -> float:
+    """Share of expected items found in `text` (1.0 when none expected)."""
+    if not expect:
+        return 1.0
+    return sum(1 for item in expect if found(item, text)) / len(expect)
+
+
+def check(task: dict, organon: Measure) -> list[str]:
+    """Threshold failures of the organon side of a task."""
+    failures = []
+    if organon.errors:
+        failures.append(f"errors: {'; '.join(organon.errors)[:200]}")
+    if organon.recall < 1.0:
+        failures.append(f"recall {organon.recall:.2f} < 1.00")
+    if "max_chars" in task and organon.chars > task["max_chars"]:
+        failures.append(f"chars {organon.chars} > {task['max_chars']}")
+    if "max_ms" in task and organon.ms > task["max_ms"]:
+        failures.append(f"{organon.ms:.0f} ms > {task['max_ms']} ms")
+    return failures
+
+
+def substitute(value: object, repo: str) -> object:
+    """Replace `{repo}` in every string of a JSON value."""
+    if isinstance(value, str):
+        return value.replace("{repo}", repo)
+    if isinstance(value, list):
+        return [substitute(item, repo) for item in value]
+    if isinstance(value, dict):
+        return {key: substitute(item, repo) for key, item in value.items()}
+    return value
+
+
+def item_paths(texts: list[str]) -> str:
+    """The `items[].path` values of JSON tool responses, one per line."""
+    paths: list[str] = []
+    for text in texts:
+        try:
+            items = json.loads(text).get("items", [])
+        except (ValueError, AttributeError):
+            continue
+        paths.extend(str(item.get("path", "")) for item in items if isinstance(item, dict))
+    return "\n".join(paths)
+
+
+def item_text(texts: list[str]) -> str:
+    """Every string in the `items` of JSON tool responses (paths, matching
+    lines, bodies), one per line, unescaped."""
+    out: list[str] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+
+    for text in texts:
+        try:
+            walk(json.loads(text).get("items", []))
+        except (ValueError, AttributeError):
+            continue
+    return "\n".join(out)
+
+
+MATCHERS = {"item_paths": item_paths, "items": item_text}
+
+
+def run_organon(
+    session: Session,
+    calls: list[dict],
+    expect: list[str],
+    repeat: int,
+    match: str | None = None,
+) -> Measure:
+    """Median time of `repeat` rounds of the task's calls, after a warm-up."""
+    params = [{"name": c["name"], "arguments": c.get("arguments", {})} for c in calls]
+    for p in params:
+        session.call("tools/call", p)
+    rounds, texts, errors = [], [], []
+    for _ in range(repeat):
+        started = time.perf_counter()
+        responses = [session.call("tools/call", p) for p in params]
+        rounds.append((time.perf_counter() - started) * 1000)
+        texts = [
+            "".join(c.get("text", "") for c in r.get("result", {}).get("content", []))
+            for r in responses
+        ]
+        errors = [e for e in (text_bytes(r)[1] for r in responses) if e]
+    text = "\n".join(texts)
+    if match is not None and match not in MATCHERS:
+        raise ValueError(f"unknown match mode: {match}")
+    matched = MATCHERS[match](texts) if match else text
+    return Measure(
+        calls=len(params),
+        chars=len(text),
+        ms=round(statistics.median(rounds), 1),
+        recall=recall(matched, expect),
+        errors=errors,
+    )
+
+
+def run_baseline(repo: Path, commands: list[str], expect: list[str]) -> Measure:
+    """Run the baseline shell commands in the repository, as an agent's tools would."""
+    started = time.perf_counter()
+    outputs = [
+        subprocess.run(
+            ["bash", "-c", command], cwd=repo, capture_output=True, text=True, check=False
+        ).stdout
+        for command in commands
+    ]
+    elapsed = (time.perf_counter() - started) * 1000
+    text = "\n".join(outputs)
+    return Measure(
+        calls=len(commands),
+        chars=len(text),
+        ms=round(elapsed, 1),
+        recall=recall(text, expect),
+    )
+
+
+def index_repo(binary: str, repo: Path, timeout: float = 600.0) -> None:
+    """Scan `repo` into the graph (watch until its first scan is logged), then
+    run the Python indexer on it (text, FTS, relations, embeddings).
+
+    The watcher's log is echoed to stderr, so a failed scan can be diagnosed.
+    """
+    watch = subprocess.Popen(
+        [binary, "watch", str(repo), "--no-index"],
+        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+    )
+    scanned = threading.Event()
+
+    def follow() -> None:
+        assert watch.stderr is not None
+        for line in watch.stderr:
+            sys.stderr.write(line)
+            if "indexed " in line or "full scan skipped" in line:
+                scanned.set()
+
+    reader = threading.Thread(target=follow, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + timeout
+    try:
+        while not scanned.wait(1) and watch.poll() is None and time.monotonic() < deadline:
+            pass
+    finally:
+        watch.terminate()
+        watch.wait(timeout=10)
+        reader.join(timeout=10)
+    if not scanned.is_set():
+        raise RuntimeError(f"organon watch did not finish scanning {repo}")
+    subprocess.run([binary, "index", str(repo)], check=True, timeout=timeout)
+
+
+def markdown(repo: str, results: list[Result]) -> str:
+    """A table for the CI job summary."""
+    lines = [
+        f"### {repo}",
+        "",
+        "| Task | organon calls / chars / ms / recall | baseline calls / chars / ms / recall | |",
+        "|---|---|---|---|",
+    ]
+    for r in results:
+        o, b = r.organon, r.baseline
+        status = r.status.replace("|", "\\|")
+        lines.append(
+            f"| {r.id} {r.question} | {o.calls} / {o.chars} / {o.ms:.0f} / {o.recall:.2f} "
+            f"| {b.calls} / {b.chars} / {b.ms:.0f} / {b.recall:.2f} | {status} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
+    parser.add_argument("binary")
+    parser.add_argument("repo")
+    parser.add_argument("tasks")
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--json", help="also write the results as JSON to this file")
+    parser.add_argument("--no-check", action="store_true", help="report only, exit 0")
+    parser.add_argument("--index", action="store_true", help="scan and index the repository first")
+    args = parser.parse_args()
+
+    repo = Path(args.repo).resolve()
+    suite = cast(dict[str, Any], substitute(json.loads(Path(args.tasks).read_text()), str(repo)))
+    if args.index:
+        index_repo(args.binary, repo)
+    session = Session(args.binary, str(repo))
+    results = []
+    try:
+        for task in suite["tasks"]:
+            expect = task.get("expect", [])
+            organon = run_organon(session, task["organon"], expect, args.repeat, task.get("match"))
+            baseline = run_baseline(repo, task.get("baseline", []), expect)
+            results.append(
+                Result(
+                    task["id"],
+                    task["question"],
+                    organon,
+                    baseline,
+                    check(task, organon),
+                    task.get("xfail"),
+                )
+            )
+    finally:
+        session.close()
+
+    print(markdown(suite["repo"], results))
+    if args.json:
+        Path(args.json).write_text(
+            json.dumps({"repo": suite["repo"], "results": [asdict(r) for r in results]}, indent=1)
+            + "\n"
+        )
+    failed = [r for r in results if r.failed]
+    if failed and not args.no_check:
+        print(f"{len(failed)} task(s) failed: {', '.join(r.id for r in failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
