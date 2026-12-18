@@ -9,6 +9,7 @@ pub mod lifecycle;
 pub mod python;
 pub mod scanner;
 pub mod sensitive;
+pub mod sources;
 pub mod watcher;
 pub mod workspace;
 
