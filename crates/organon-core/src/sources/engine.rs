@@ -19,22 +19,30 @@ use sha2::{Digest, Sha256};
 
 use super::state::{State, Tracked};
 use super::{is_safe_relative_path, Change, ChangeSource, RemoteObject, SourceError};
+use crate::ignore::SYNC_TEMP_SUFFIX;
 
-/// Retry policy for rate-limited calls.
+/// Retry policy for rate-limited calls, and a size cap.
 pub struct SyncOptions {
     /// Retries per call after a rate-limit answer.
     pub max_retries: u32,
     /// Longest single wait, whatever the source asks for.
     pub max_backoff: Duration,
+    /// Objects the source lists as larger than this are skipped, not
+    /// downloaded (they are held in memory while written).
+    pub max_object_bytes: u64,
     /// How to wait; tests replace it to run without sleeping.
     pub sleep: Box<dyn Fn(Duration)>,
 }
+
+/// Default `max_object_bytes`: the indexer's default file size limit.
+pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 100 * 1024 * 1024;
 
 impl Default for SyncOptions {
     fn default() -> Self {
         Self {
             max_retries: 5,
             max_backoff: Duration::from_secs(60),
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
             sleep: Box::new(std::thread::sleep),
         }
     }
@@ -50,7 +58,9 @@ pub struct SyncReport {
     pub unchanged: usize,
     /// Local edits preserved or changes not applied, one line each.
     pub conflicts: Vec<String>,
-    /// Objects skipped because their path is unsafe or already taken.
+    /// Objects not mirrored this time, one line each: unsafe or taken
+    /// paths, objects over the size cap, and objects of a full listing that
+    /// failed to download or write (retried on the next sync).
     pub skipped: Vec<String>,
     pub pages: usize,
     /// The cursor had expired and a full listing was done instead.
@@ -87,7 +97,8 @@ impl SyncEngine {
         let mut snapshot = false;
         // Changes whose path another object still holds; retried at the end,
         // when deletes and moves later in the delta have freed it.
-        let mut deferred: Vec<Change> = Vec::new();
+        // Each with whether it came from a snapshot page (see below).
+        let mut deferred: Vec<(Change, bool)> = Vec::new();
         loop {
             let page = match with_retry(opts, || source.changes(cursor.as_deref())) {
                 Err(SourceError::CursorExpired) if cursor.is_some() && !report.cursor_reset => {
@@ -108,10 +119,19 @@ impl SyncEngine {
             report.pages += 1;
             snapshot |= page.snapshot;
             for change in page.changes {
-                if let Applied::PathTaken =
-                    self.apply(&change, source, opts, &mut report, &mut seen)?
-                {
-                    deferred.push(change);
+                match self.apply(&change, source, opts, &mut report, &mut seen) {
+                    Ok(Applied::Done) => {}
+                    Ok(Applied::PathTaken) => deferred.push((change, page.snapshot)),
+                    // One bad object (archived, denied, a file where a
+                    // directory must go) must not block the rest. A full
+                    // listing offers it again next time; a delta would not,
+                    // so delta pages still stop the sync.
+                    Err(e) if page.snapshot && !is_fatal(&e) => {
+                        let path = change_path(&change);
+                        warn!("source {}: skipping {path}: {e:#}", source.name());
+                        report.skipped.push(format!("{path}: {e:#}"));
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             cursor = Some(page.cursor);
@@ -126,12 +146,18 @@ impl SyncEngine {
                 }
             }
         }
-        for change in deferred {
-            if let Applied::PathTaken = self.apply(&change, source, opts, &mut report, &mut seen)? {
-                report.skipped.push(format!(
-                    "{}: path already used by another object",
-                    change_path(&change)
-                ));
+        for (change, from_snapshot) in deferred {
+            let path = change_path(&change);
+            match self.apply(&change, source, opts, &mut report, &mut seen) {
+                Ok(Applied::Done) => {}
+                Ok(Applied::PathTaken) => report
+                    .skipped
+                    .push(format!("{path}: path already used by another object")),
+                Err(e) if from_snapshot && !is_fatal(&e) => {
+                    warn!("source {}: skipping {path}: {e:#}", source.name());
+                    report.skipped.push(format!("{path}: {e:#}"));
+                }
+                Err(e) => return Err(e),
             }
         }
         if let Some(cursor) = cursor {
@@ -193,6 +219,13 @@ impl SyncEngine {
     ) -> Result<Applied> {
         if !is_safe_relative_path(&object.path) {
             report.skipped.push(format!("{}: unsafe path", object.path));
+            return Ok(Applied::Done);
+        }
+        if let Some(size) = object.size.filter(|&s| s > opts.max_object_bytes) {
+            report.skipped.push(format!(
+                "{}: {size} bytes, over the {} byte limit",
+                object.path, opts.max_object_bytes
+            ));
             return Ok(Applied::Done);
         }
         if let Some(owner) = self.state.by_path(&object.path)? {
@@ -385,9 +418,13 @@ fn ensure_parent(path: &Path) -> Result<()> {
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.organon-sync"));
+    // Ignored by the watcher and scanner (see `SYNC_TEMP_SUFFIX`).
+    let tmp = path.with_file_name(format!(".{name}{SYNC_TEMP_SUFFIX}"));
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("replacing {}", path.display())
+    })?;
     Ok(())
 }
 
@@ -412,6 +449,16 @@ fn prune_empty_dirs(root: &Path, removed: &Path) {
         }
         dir = d.parent();
     }
+}
+
+/// Errors that stop a sync: retrying other objects cannot help.
+fn is_fatal(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<SourceError>(),
+            Some(SourceError::Auth(_) | SourceError::RateLimited { .. })
+        )
+    })
 }
 
 fn unix_now() -> i64 {
@@ -506,6 +553,7 @@ mod tests {
             SyncOptions {
                 max_retries: 2,
                 max_backoff: Duration::from_secs(30),
+                max_object_bytes: 1024,
                 sleep: Box::new(move |d| waits.borrow_mut().push(d)),
             }
         }
@@ -689,6 +737,62 @@ mod tests {
             *fx.waits.borrow(),
             [Duration::from_secs(30), Duration::from_secs(1)]
         );
+    }
+
+    #[test]
+    fn a_bad_object_in_a_listing_is_skipped_not_fatal() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let a = src.blob("a", "v1", "a");
+        let b = src.blob("b", "v1", "b");
+        let mut big = src.blob("big", "v1", "x");
+        big.size = Some(4096);
+        let file = src.blob("dir", "v1", "file");
+        let nested = src.blob("dir/inner", "v1", "under a file");
+        src.page(
+            vec![
+                Change::Upsert(b.clone()),
+                Change::Upsert(a),
+                Change::Upsert(big),
+                Change::Upsert(file),
+                Change::Upsert(nested),
+            ],
+            "c1",
+            false,
+            true,
+        );
+        // b fails once (e.g. an archived S3 object); a downloads.
+        src.fetch_errors
+            .push_back(SourceError::Other(anyhow::anyhow!("InvalidObjectState")));
+        let r = fx.sync(&mut src);
+        assert_eq!(r.created, 2, "a and dir: {r:?}");
+        assert_eq!(r.skipped.len(), 3, "{r:?}");
+        assert!(r.skipped[0].starts_with("b: "), "{r:?}");
+        assert!(r.skipped[1].contains("over the 1024 byte limit"), "{r:?}");
+        assert!(r.skipped[2].starts_with("dir/inner: "), "{r:?}");
+
+        // The cursor moved on, and the next listing retries b.
+        src.page(vec![Change::Upsert(b)], "c2", false, true);
+        let r = fx.sync(&mut src);
+        assert_eq!(src.cursors_asked.last(), Some(&Some("c1".to_string())));
+        assert_eq!((r.created, fx.read("b").as_deref()), (1, Some("b")));
+    }
+
+    #[test]
+    fn fetch_errors_on_delta_pages_and_auth_errors_still_stop() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let a = src.blob("a", "v1", "a");
+        src.page(vec![Change::Upsert(a.clone())], "c1", false, false);
+        src.fetch_errors
+            .push_back(SourceError::Other(anyhow::anyhow!("boom")));
+        let opts = fx.opts();
+        assert!(fx.engine.sync(&mut src, &opts).is_err());
+
+        src.page(vec![Change::Upsert(a)], "c1", false, true);
+        src.fetch_errors
+            .push_back(SourceError::Auth("HTTP 403 AccessDenied".into()));
+        assert!(fx.engine.sync(&mut src, &opts).is_err());
     }
 
     #[test]
