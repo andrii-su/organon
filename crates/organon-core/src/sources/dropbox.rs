@@ -142,12 +142,16 @@ impl<T: HttpTransport> DropboxSource<T> {
                 if entry.rev.is_none() {
                     warn!("Dropbox entry {display} has no rev; left out");
                 }
+                let rev = entry.rev?;
                 Some(Change::Upsert(RemoteObject {
                     key: lower,
                     path,
-                    version: entry.rev?,
+                    version: rev.clone(),
                     size: entry.size,
                     modified_at: entry.server_modified.as_deref().and_then(parse_iso8601),
+                    // Dropbox's revision of the file; the API names no author.
+                    revision: Some(rev),
+                    author: None,
                 }))
             }
             "deleted" => {

@@ -24,6 +24,19 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
   rules as local files.
 - **State** (`state.db` per source): the cursor, and for each remote key the
   mirrored path, version and SHA-256 of the bytes written.
+- **Revisions.** Each version written to the mirror is also logged (the 50
+  newest per key): content hash, source revision and author where the source
+  reports them, and the sync time. Git: the newest commit touching the file
+  in the synced range (at most 5,000 commits back), with merges credited
+  only for files they changed relative to every parent (conflict
+  resolutions), and the commit time. Author names are cut to 100 characters
+  without control characters; they are remote text, not instructions.
+  Files mirrored before revisions were logged get one entry on their next
+  listing (a full listing, or a delta that touches them). History events store the hash of the file they saw, so MCP
+  `get_history` marks each event in a mirror with `source_revision` and
+  `source_author`, and `prepare_edit` adds `source` and a warning that a sync
+  replaces local edits. WebDAV and S3 list no author, so their entries carry
+  only the version and times.
 - **Identity.** The remote key (Drive file id, Graph item id, `oc:fileid`, S3
   key, git path) is the identity. When a key shows up at a new path, the
   engine moves the mirrored file instead of deleting and re-creating it; the
@@ -265,8 +278,9 @@ Notes per provider, from their docs:
    skip unchanged subtrees (needs the previous listing); RFC 6578 deltas.
 4. `[[sources]]` config and `organon source sync <name>` (done);
    `organon watch` syncs sources with `sync_interval_secs` (done).
-5. Change history from sources: record the remote author and commit/revision
-   with each event, so `prepare_edit` can say who changed a synced file.
+5. Change history from sources: the remote author and commit/revision of
+   each synced version, matched to history events by content hash (done for
+   git; WebDAV and S3 report no author; Dropbox next, with `rev`).
 6. S3-compatible adapter (done). Dropbox adapter and the token file shared
    by OAuth sources (done). Drive and OneDrive next; OneDrive's delta omits
    item paths, so it must keep a folder map between syncs.

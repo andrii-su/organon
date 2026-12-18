@@ -86,6 +86,18 @@ fn lists_then_follows_the_cursor_downloading_by_revision() {
         !mirror.join("other.md").exists(),
         "a sibling folder is not inside /Notes"
     );
+    // The Dropbox rev is logged as the source revision (no author in the API).
+    let file = crate::sources::revisions::mirrored_file_at(
+        "notes",
+        "dropbox",
+        &mirror,
+        &dir.path().join("state.db"),
+        &mirror.join("Plan.md"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(file.revisions[0].revision.as_deref(), Some("a1c10ce0dd78"));
+    assert_eq!(file.revisions[0].author, None);
     {
         let reqs = fake.requests.lock().unwrap();
         assert_eq!(reqs[0].url, "https://api/files/list_folder");

@@ -154,6 +154,8 @@ impl<T: HttpTransport> ChangeSource for S3Source<T> {
                         version: o.etag,
                         size: o.size,
                         modified_at: o.last_modified,
+                        revision: None,
+                        author: None,
                     })
                 })
             })
