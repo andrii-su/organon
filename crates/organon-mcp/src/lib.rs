@@ -34,6 +34,9 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod bridge;
+use bridge::{BridgeWorker, WorkerError};
+
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
 const MAX_MCP_GRAPH_DEPTH: u8 = 5;
@@ -42,6 +45,9 @@ const FRESHNESS_TTL: Duration = Duration::from_secs(30);
 const FRESHNESS_EXAMPLES: usize = 10;
 /// Above this many files the request-path freshness walk gives up ("unknown").
 const FRESHNESS_MAX_FILES: usize = 20_000;
+/// Longest wait for one reply from the Python bridge worker. The first search
+/// of a session may load (or download) the embedding model.
+const BRIDGE_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -369,6 +375,8 @@ pub struct McpService {
     config: OrgConfig,
     scope: Option<PathBuf>,
     freshness_cache: Arc<Mutex<Option<(Instant, IndexFreshness)>>>,
+    /// Long-lived Python bridge, started on the first Python call.
+    bridge_worker: Arc<Mutex<Option<BridgeWorker>>>,
 }
 
 #[derive(Clone)]
@@ -541,6 +549,7 @@ impl McpService {
             config,
             scope,
             freshness_cache: Arc::new(Mutex::new(None)),
+            bridge_worker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1591,22 +1600,53 @@ impl McpService {
         organon_core::config::organon_home().join("saved_queries.json")
     }
 
-    /// Invoke the Python AI layer via the argument-safe bridge. The request is
-    /// passed as JSON in ORGANON_BRIDGE_ARGS rather than interpolated into a
-    /// `python -c` snippet, so user-controlled strings never reach Python source.
-    ///
-    /// Runs through `uv run --project <organon-root>`, like the CLI, so the
-    /// bridge finds the `ai` package however the binary was installed.
+    fn bridge_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "ORGANON_VECTORS_DB".to_string(),
+                self.config.indexer.vectors_path.clone(),
+            ),
+            (
+                "ORGANON_EMBED_MODEL".to_string(),
+                self.config.indexer.embed_model.clone(),
+            ),
+        ]
+    }
+
+    /// Invoke the Python AI layer: through the session's long-lived bridge
+    /// worker when it is available, else a one-shot `python -m ai.bridge`.
     fn python_bridge(&self, args: &serde_json::Value) -> Result<String> {
         // Resolve the AI layer only from ORGANON_PYTHON_PROJECT or the binary's
         // own location, never from the workspace the server was started in.
         let root = python::trusted_python_project_root()?;
-        let invocation = bridge_invocation(&root);
+        let mut worker = self.bridge_worker.lock_recover();
+        let worker = worker.get_or_insert_with(|| {
+            let mut invocation = bridge_invocation(&root);
+            invocation.args.push("--serve".to_string());
+            BridgeWorker::new(invocation, self.bridge_env(), BRIDGE_WORKER_TIMEOUT)
+        });
+        match worker.request(args) {
+            Ok(output) => Ok(output),
+            Err(WorkerError::Remote(message)) => bail!("python error: {message}"),
+            Err(err @ WorkerError::Transport(_)) => {
+                debug!("{err}; using a one-shot bridge call");
+                self.python_bridge_once(&root, args)
+            }
+        }
+    }
+
+    /// One-shot bridge call. The request is passed as JSON in
+    /// ORGANON_BRIDGE_ARGS rather than interpolated into a `python -c`
+    /// snippet, so user-controlled strings never reach Python source.
+    ///
+    /// Runs through `uv run --project <organon-root>`, like the CLI, so the
+    /// bridge finds the `ai` package however the binary was installed.
+    fn python_bridge_once(&self, root: &Path, args: &serde_json::Value) -> Result<String> {
+        let invocation = bridge_invocation(root);
         debug!("python_bridge: {}", invocation.display());
         let run = |inv: &python::PythonInvocation| {
             let mut cmd = inv.command();
-            cmd.env("ORGANON_VECTORS_DB", &self.config.indexer.vectors_path)
-                .env("ORGANON_EMBED_MODEL", &self.config.indexer.embed_model)
+            cmd.envs(self.bridge_env())
                 .env("ORGANON_BRIDGE_ARGS", args.to_string());
             cmd.output()
         };
@@ -1618,7 +1658,7 @@ impl McpService {
             // `-m ai.bridge` always resolves to Organon's own package.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut started = None;
-                for fallback in fallback_bridge_invocations(&root) {
+                for fallback in fallback_bridge_invocations(root) {
                     match run(&fallback) {
                         Ok(out) => {
                             debug!("python_bridge: uv not found, used {}", fallback.display());
