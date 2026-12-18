@@ -797,7 +797,7 @@ impl McpService {
     }
 
     pub fn get_entity(&self, path: &str) -> Result<Option<Entity>> {
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         self.open_graph()?.get_by_path(&path)
     }
@@ -806,7 +806,7 @@ impl McpService {
     pub fn get_entity_response(&self, path: &str) -> Result<GetEntityResponse> {
         let entity = self.get_entity(path)?;
         let file_status = file_status(
-            &normalize_request_path(path),
+            &self.resolve_path(path),
             entity.as_ref(),
             &self.config,
             self.scope.as_deref(),
@@ -940,7 +940,7 @@ impl McpService {
         include_archive: bool,
     ) -> Result<HistoryResponse> {
         let limit = limit.min(MAX_MCP_RESULTS);
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let entries = self
             .open_graph()?
@@ -959,7 +959,7 @@ impl McpService {
 
     pub fn get_impact(&self, path: &str, depth: u8) -> Result<ImpactResponse> {
         let depth = depth.min(MAX_MCP_GRAPH_DEPTH);
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let entries: Vec<_> = self
             .open_graph()?
@@ -1151,7 +1151,7 @@ impl McpService {
         path_prefix: Option<&str>,
     ) -> Result<(Vec<SearchHit>, Option<RefreshStats>)> {
         let limit = limit.min(MAX_MCP_RESULTS);
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let path_prefix = self.effective_prefix(path_prefix)?;
         let output = self.python_bridge(&serde_json::json!({
@@ -1184,7 +1184,7 @@ impl McpService {
     }
 
     pub fn get_graph(&self, path: &str, depth: u8) -> Result<RelationGraph> {
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let graph = self.open_graph()?;
         let depth = depth.min(3);
@@ -1404,7 +1404,7 @@ impl McpService {
         if query.is_none() && seed_path.is_none() {
             bail!("provide query or path");
         }
-        let seed_path = seed_path.map(canonical_path_string);
+        let seed_path = seed_path.map(|path| self.resolve_path(path));
         if let Some(path) = &seed_path {
             self.ensure_in_scope(path)?;
         }
@@ -1504,7 +1504,7 @@ impl McpService {
     /// A line window of a file's text. Plain UTF-8 files are read directly;
     /// binary formats (PDF) go through the Python extractor first.
     pub fn get_file_window(&self, path: &str, req: WindowRequest) -> Result<FileContent> {
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         if organon_core::sensitive::is_sensitive(Path::new(&path)) {
             bail!("content withheld: {path} is a sensitive file (secrets or keys)");
@@ -1582,7 +1582,7 @@ impl McpService {
     }
 
     fn effective_prefix(&self, requested: Option<&str>) -> Result<Option<String>> {
-        let requested = requested.map(canonical_path_string);
+        let requested = requested.map(|prefix| self.resolve_path(prefix));
         match (&self.scope, requested) {
             (Some(scope), Some(prefix)) => {
                 let scope = scope.to_string_lossy();
@@ -1594,6 +1594,19 @@ impl McpService {
             }
             (Some(scope), None) => Ok(Some(scope.to_string_lossy().to_string())),
             (None, prefix) => Ok(prefix),
+        }
+    }
+
+    /// Absolute, canonical form of a path from a request. A relative path is
+    /// taken from the session scope (agents often name files relative to the
+    /// project), or from the server's working directory when there is no
+    /// scope.
+    fn resolve_path(&self, path: &str) -> String {
+        match &self.scope {
+            Some(scope) if Path::new(path).is_relative() => {
+                canonical_path_string(&scope.join(path).to_string_lossy())
+            }
+            _ => canonical_path_string(path),
         }
     }
 
@@ -2409,22 +2422,38 @@ fn parse_date_to_timestamp(date: &str) -> Result<i64> {
         .timestamp())
 }
 
+/// Canonical form of `path`; for a path that does not exist (a deleted
+/// file's history), `.` and `..` are resolved lexically, so `scope/../x`
+/// cannot pass a prefix check as if it were inside `scope`.
 fn canonical_path_string(path: &str) -> String {
     let path = Path::new(path);
     std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
+        .unwrap_or_else(|_| lexically_normalized(path))
         .to_string_lossy()
         .to_string()
+}
+
+fn lexically_normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn path_within_prefix(path: &str, prefix: &str) -> bool {
     path == prefix
         || (prefix == "/" && path.starts_with('/'))
         || path.starts_with(&format!("{prefix}/"))
-}
-
-fn normalize_request_path(path: &str) -> String {
-    canonical_path_string(path)
 }
 
 fn path_query_hint(path: &str) -> String {
@@ -2649,6 +2678,35 @@ mod tests {
             graph,
             file,
         )
+    }
+
+    #[test]
+    fn relative_paths_are_taken_from_the_session_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/lib.rs");
+        std::fs::write(&file, "pub fn a() {}\n").unwrap();
+        let (service, graph, _db) = temp_scoped_service(root.to_str().unwrap());
+        graph
+            .upsert(&Entity::from_path(file.to_str().unwrap()).unwrap())
+            .unwrap();
+
+        for request in ["src/lib.rs", "./src/lib.rs", file.to_str().unwrap()] {
+            let entity = service.get_entity(request).unwrap();
+            assert_eq!(
+                entity.map(|e| e.path).as_deref(),
+                file.to_str(),
+                "{request}"
+            );
+        }
+        assert_eq!(
+            service.effective_prefix(Some("src")).unwrap().as_deref(),
+            root.join("src").to_str()
+        );
+        // `..` still cannot leave the scope.
+        assert!(service.get_entity("../outside.rs").is_err());
+        assert!(service.effective_prefix(Some("..")).is_err());
     }
 
     #[test]
