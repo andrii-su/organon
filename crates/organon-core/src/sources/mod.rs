@@ -20,7 +20,7 @@ pub mod token;
 pub mod webdav;
 
 pub use config::{SourceConfig, SourceKind};
-pub use engine::{SyncEngine, SyncOptions, SyncReport};
+pub use engine::{SyncEngine, SyncOptions, SyncReport, SyncStatus};
 
 /// One file as the source sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]

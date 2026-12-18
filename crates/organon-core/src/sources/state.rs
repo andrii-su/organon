@@ -16,6 +16,14 @@ pub(crate) struct Tracked {
     pub content_hash: String,
 }
 
+/// The `last_sync` row: when the last sync finished, and its JSON report
+/// or its error.
+pub(crate) struct LastSync {
+    pub finished_at: i64,
+    pub report: Option<String>,
+    pub error: Option<String>,
+}
+
 pub(crate) struct State {
     conn: Connection,
 }
@@ -37,9 +45,43 @@ impl State {
                  path TEXT NOT NULL UNIQUE,
                  version TEXT NOT NULL,
                  content_hash TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS last_sync (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 finished_at INTEGER NOT NULL,
+                 report TEXT,
+                 error TEXT
              );",
         )?;
         Ok(Self { conn })
+    }
+
+    /// Record how the last sync ended: a JSON report, or an error.
+    pub fn set_last_sync(&self, now: i64, report: Option<&str>, error: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO last_sync (id, finished_at, report, error) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET finished_at = ?1, report = ?2, error = ?3",
+            params![now, report, error],
+        )?;
+        Ok(())
+    }
+
+    /// How the last sync ended, if any sync has finished.
+    pub fn last_sync(&self) -> Result<Option<LastSync>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT finished_at, report, error FROM last_sync WHERE id = 1",
+                [],
+                |r| {
+                    Ok(LastSync {
+                        finished_at: r.get(0)?,
+                        report: r.get(1)?,
+                        error: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn cursor(&self) -> Result<Option<String>> {
