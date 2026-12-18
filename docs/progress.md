@@ -114,7 +114,26 @@ repo-policy checks until their base merges. Their Rust tests were run locally
    s3` / `rclone serve webdav`, see #268 and #260). A CI job could run the
    same check: rclone is one static binary.
 
+Why these were not started tonight:
+
+- 2–4 change the sources API (`ChangePage`/`Change`) or build on it. The
+  sources PRs form a tree, not a chain: git, S3, the watcher and #269 sit on
+  different branches, and no branch contains them all. A change stacked on
+  one would break the siblings' struct literals and exhaustive matches when
+  they merge. Start after the sources stack is on `main`. Plan for 4: a
+  `ChangePage` list of unchanged directories that snapshot deletion leaves
+  alone, with collection ETags kept in the cursor, on Nextcloud only (plain
+  WebDAV servers do not propagate ETags to parent collections).
+- 1 needs a release build, too heavy for this pod; run it in CI.
+- 5 downloads a binary in CI, which the supply-chain policy (Plumber) must
+  allow: see the question below.
+
 ### Open questions (owner)
+
+- Run the rclone S3/WebDAV checks in CI (item 5)? It downloads the rclone
+  binary at run time, which Plumber may flag like `dtolnay/rust-toolchain`.
+  Recommendation: yes, pinned version plus a SHA-256 check, in a separate
+  weekly workflow, not on every PR.
 
 - `[search].default_mode` is `vector`. Agents mostly search for identifiers,
   where FTS is exact and fast (9 ms vs ~100 ms warm hybrid). Recommendation:
