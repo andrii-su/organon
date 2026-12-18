@@ -58,16 +58,30 @@ pub trait HttpTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, SourceError>;
 }
 
-/// HTTP via the `curl` executable, with optional basic auth.
+/// HTTP via the `curl` executable, with optional basic auth or AWS SigV4.
 pub struct CurlTransport {
     credentials: Option<(String, String)>,
+    /// curl `--aws-sigv4` provider string; the credentials are then the
+    /// access key id and secret key.
+    aws_sigv4: Option<String>,
     timeout: Duration,
 }
 
 impl CurlTransport {
+    /// Basic auth with `(user, password)`, or no auth.
     pub fn new(credentials: Option<(String, String)>) -> Self {
         Self {
             credentials,
+            aws_sigv4: None,
+            timeout: Duration::from_secs(120),
+        }
+    }
+
+    /// Sign every request for S3 in `region` with `(access key id, secret)`.
+    pub fn aws_s3(access_key_id: String, secret_access_key: String, region: &str) -> Self {
+        Self {
+            credentials: Some((access_key_id, secret_access_key)),
+            aws_sigv4: Some(format!("aws:amz:{region}:s3")),
             timeout: Duration::from_secs(120),
         }
     }
@@ -129,7 +143,15 @@ impl HttpTransport for CurlTransport {
         if let Some(body) = &req.body {
             config.push(format!("data-binary = {}", curl_quote(body)));
         }
-        let mut child = Command::new("curl")
+        let mut cmd = Command::new("curl");
+        // On the command line, not in the config: curl skips unknown config
+        // options silently, so a curl without SigV4 would send the keys as
+        // Basic auth; an unknown argument makes it fail instead. The provider
+        // string is not secret.
+        if let Some(provider) = &self.aws_sigv4 {
+            cmd.arg("--aws-sigv4").arg(provider);
+        }
+        let mut child = cmd
             .args(["--silent", "--show-error", "--config", "-", "--dump-header"])
             .arg(headers_file.path())
             .stdin(Stdio::piped())

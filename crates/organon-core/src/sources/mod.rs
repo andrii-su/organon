@@ -13,6 +13,7 @@ pub mod config;
 pub mod engine;
 pub mod git;
 pub mod http;
+pub mod s3;
 mod state;
 pub mod webdav;
 
