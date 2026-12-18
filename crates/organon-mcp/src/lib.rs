@@ -143,6 +143,10 @@ pub struct QueryFilesResponse {
     pub items: Vec<RouteFileCandidate>,
     pub has_more: bool,
     pub coverage_note: String,
+    /// E.g. semantic candidates that came from full-text search because the
+    /// Python layer is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -517,6 +521,9 @@ pub struct McpService {
     freshness_cache: Arc<Mutex<Option<(Instant, IndexFreshness)>>>,
     /// Long-lived Python bridge, started on the first Python call.
     bridge_worker: Arc<Mutex<Option<BridgeWorker>>>,
+    /// Whether the Python layer is there ([`python_layer_lookup`]; tests
+    /// substitute their own).
+    python_layer: fn() -> Result<()>,
 }
 
 #[derive(Clone)]
@@ -682,6 +689,10 @@ pub struct RunSavedQueryResponse {
     /// Result items. For find: entity objects. For search: search hit objects.
     pub items: Vec<serde_json::Value>,
     pub total: usize,
+    /// E.g. a semantic search that ran as full-text search because the
+    /// Python layer is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -727,7 +738,14 @@ impl McpService {
             scope,
             freshness_cache: Arc::new(Mutex::new(None)),
             bridge_worker: Arc::new(Mutex::new(None)),
+            python_layer: python_layer_lookup,
         }
+    }
+
+    /// The mode a search in `mode` runs in here, and the warning to return
+    /// when vector or hybrid falls back to full-text search.
+    pub fn search_mode(&self, mode: SearchMode) -> (SearchMode, Option<String>) {
+        runnable_search_mode(mode, self.python_layer)
     }
 
     pub fn from_config(config: OrgConfig) -> Self {
@@ -759,6 +777,7 @@ impl McpService {
                 items: response.items,
                 has_more: response.has_more,
                 coverage_note: response.coverage_note,
+                warnings: Vec::new(),
             });
         }
         let prefix = self.effective_prefix(path_prefix)?;
@@ -799,7 +818,9 @@ impl McpService {
                 }
             }
         }
+        let mut warnings = Vec::new();
         if include_semantic {
+            warnings.extend(self.search_mode(SearchMode::Vector).1);
             let filter = build_find_filter(None, None, None, None, MAX_MCP_RESULTS)?;
             for hit in self.search_files(
                 query,
@@ -825,6 +846,7 @@ impl McpService {
             items: candidates.into_iter().skip(offset).take(limit).collect(),
             has_more,
             coverage_note: "Direct percentages are literal query-token coverage in indexed text or path, not relevance probability. Connected and semantic candidates have no percentage. Unindexed, ignored, sensitive, or truncated content may be absent; semantic candidates are capped at 100.".to_string(),
+            warnings,
         })
     }
 
@@ -1244,7 +1266,11 @@ impl McpService {
         let sq = store
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("no saved query named '{name}'"))?;
+        self.run_query_spec(sq)
+    }
 
+    /// Run one saved query (`kind`, `query`, `mode`, filters, `limit`).
+    fn run_query_spec(&self, sq: &serde_json::Value) -> Result<RunSavedQueryResponse> {
         let kind = sq["kind"].as_str().unwrap_or("find");
         let limit = sq
             .get("limit")
@@ -1273,6 +1299,7 @@ impl McpService {
                     kind: "find".to_string(),
                     items,
                     total,
+                    warnings: Vec::new(),
                 })
             }
             "search" => {
@@ -1303,6 +1330,7 @@ impl McpService {
                     kind: "search".to_string(),
                     items,
                     total,
+                    warnings: self.search_mode(mode).1.into_iter().collect(),
                 })
             }
             other => bail!("unknown query kind '{other}'"),
@@ -1452,7 +1480,7 @@ impl McpService {
         };
         // Every caller (tools, saved queries, `query_files` semantic
         // candidates) gets the full-text fallback; the tools also report it.
-        let (mode, _) = runnable_search_mode(mode, python_layer_lookup);
+        let (mode, _) = self.search_mode(mode);
 
         if matches!(mode, SearchMode::Vector | SearchMode::Hybrid) {
             let (results, stats) =
@@ -1984,10 +2012,20 @@ const NO_PYTHON_FTS_WARNING: &str = "semantic search needs the Organon Python la
 /// wrong, the search reports that misconfiguration instead of silently
 /// falling back to full-text search.
 fn python_layer_lookup() -> Result<()> {
-    if std::env::var_os("ORGANON_PYTHON_PROJECT").is_some_and(|v| !v.is_empty()) {
+    python_layer_from(
+        std::env::var_os("ORGANON_PYTHON_PROJECT"),
+        python::trusted_python_project_root,
+    )
+}
+
+fn python_layer_from<T>(
+    explicit: Option<std::ffi::OsString>,
+    find: impl FnOnce() -> Result<T>,
+) -> Result<()> {
+    if explicit.is_some_and(|v| !v.is_empty()) {
         return Ok(());
     }
-    python::trusted_python_project_root().map(|_| ())
+    find().map(|_| ())
 }
 
 /// The search mode to run: vector and hybrid need the Python layer, so when
@@ -2117,7 +2155,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Find files for an endpoint, functionality, or model. Returns paged direct, connected, and optional semantic candidates with reasons; percentages measure literal query-token coverage only, never relevance probability."
+        description = "Find files for an endpoint, functionality, or model. Returns paged direct, connected, and optional semantic candidates with reasons; percentages measure literal query-token coverage only, never relevance probability. Without the Python layer, semantic candidates come from full-text search (see `warnings`)."
     )]
     async fn query_files(
         &self,
@@ -2174,8 +2212,9 @@ impl OrganonMcpServer {
         &self,
         Parameters(req): Parameters<SearchFilesRequest>,
     ) -> Result<Json<SearchFilesResponse>, String> {
-        let (mode, fallback) =
-            runnable_search_mode(req.mode.unwrap_or(SearchMode::Vector), python_layer_lookup);
+        let (mode, fallback) = self
+            .service
+            .search_mode(req.mode.unwrap_or(SearchMode::Vector));
         let explain = req.explain.unwrap_or(false);
         let metadata_filter = build_find_filter(
             req.state,
@@ -2217,8 +2256,9 @@ impl OrganonMcpServer {
         let limit = req.limit.unwrap_or(10);
         let metadata_filter = build_find_filter(req.state, req.extension, None, None, limit)
             .map_err(|e| e.to_string())?;
-        let (mode, fallback) =
-            runnable_search_mode(req.mode.unwrap_or(SearchMode::Hybrid), python_layer_lookup);
+        let (mode, fallback) = self
+            .service
+            .search_mode(req.mode.unwrap_or(SearchMode::Hybrid));
         self.service
             .build_context(BuildContextParams {
                 query: req.query.as_deref(),
@@ -2392,7 +2432,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Run a saved named query and return its results (find or search depending on how it was saved)."
+        description = "Run a saved named query and return its results (find or search depending on how it was saved). Without the Python layer, a vector or hybrid search runs as full-text search (see `warnings`)."
     )]
     async fn run_saved_query(
         &self,
@@ -3555,6 +3595,54 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, strong, "{hits:?}");
         assert!(hits[0].score > hits[1].score, "{hits:?}");
+    }
+
+    fn no_python() -> Result<()> {
+        bail!("no Python layer")
+    }
+
+    #[test]
+    fn saved_and_file_queries_report_the_full_text_fallback() {
+        let (mut svc, graph, _file) = temp_service();
+        svc.python_layer = no_python;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("graph.rs").to_string_lossy().into_owned();
+        std::fs::write(&path, "entity graph sqlite search").unwrap();
+        graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+        graph
+            .update_fts(&path, "graph.rs", "entity graph sqlite search")
+            .unwrap();
+
+        let vector = serde_json::json!({"kind": "search", "query": "graph sqlite"});
+        let out = svc.run_query_spec(&vector).unwrap();
+        assert_eq!(out.total, 1, "it ran as full-text search");
+        assert_eq!(out.warnings, [NO_PYTHON_FTS_WARNING]);
+        let fts = serde_json::json!({"kind": "search", "query": "graph sqlite", "mode": "fts"});
+        assert!(svc.run_query_spec(&fts).unwrap().warnings.is_empty());
+
+        let files = svc
+            .query_files("graph", FileQueryKind::Functionality, None, 10, 0, true)
+            .unwrap();
+        assert_eq!(files.warnings, [NO_PYTHON_FTS_WARNING]);
+        let files = svc
+            .query_files("graph", FileQueryKind::Functionality, None, 10, 0, false)
+            .unwrap();
+        assert!(
+            files.warnings.is_empty(),
+            "no semantic candidates asked for"
+        );
+    }
+
+    #[test]
+    fn an_explicit_python_project_counts_as_present() {
+        let missing = || -> Result<()> { bail!("not found") };
+        // Set but wrong: the search runs and reports the misconfiguration,
+        // instead of silently falling back to full-text search.
+        assert!(python_layer_from(Some("/nonexistent".into()), missing).is_ok());
+        assert!(python_layer_from(Some("".into()), missing).is_err());
+        assert!(python_layer_from(None, missing).is_err());
+        assert!(python_layer_from(None, || Ok(())).is_ok());
     }
 
     #[test]
