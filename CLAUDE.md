@@ -60,3 +60,11 @@ Notes for agents working on this repo. Keep them short and current.
   security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
   Checkouts use `persist-credentials: false`, so any `git push` in a job must
   authenticate on its own (see the tag push in `release_merge.sh`).
+- SQLite FTS5: `bm25()` is negative (more negative = better match), and bare
+  words in a `MATCH` query cannot contain `.`, `/` or `-` (`graph.rs` is a
+  syntax error). Build queries with quoted phrases (`fts_any_term_query` in
+  `graph.rs`) and map ranks with `fts_relevance`.
+- Checking a source adapter against a real server: `rclone serve s3` and
+  `rclone serve webdav` (one static binary from downloads.rclone.org; MinIO
+  no longer ships binaries). Pass `--dir-cache-time 0s`, or listings are
+  cached for 5 minutes. Steps in docs/sources.md (S3 notes).
