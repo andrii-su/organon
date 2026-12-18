@@ -66,6 +66,19 @@ pub struct Graph {
     conn: Connection,
 }
 
+/// SHA-256 of zero bytes: the content hash of every empty file.
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Most text stored per file for full-text search; the Python indexer uses
+/// the same limit (`FTS_MAX_CHARS`).
+pub const FTS_MAX_BYTES: usize = 256 * 1024;
+
+/// Characters of each file's indexed text that `query_files` scans for
+/// literal terms and route fragments. The FTS index itself covers
+/// [`FTS_MAX_BYTES`]; these scans run over every matching row in Rust, so
+/// they read only the start of large files.
+const TEXT_MATCH_CHARS: i64 = 16 * 1024;
+
 /// Filters for [`Graph::find_history_events`]; unset bounds do not filter.
 #[derive(Debug, Default, Clone)]
 pub struct HistoryEventQuery<'a> {
@@ -1120,7 +1133,8 @@ impl Graph {
 
     // ── FTS5 ──────────────────────────────────────────────────────────────────
 
-    /// Update FTS index for a file after text extraction.
+    /// Update FTS index for a file after text extraction (the first
+    /// [`FTS_MAX_BYTES`] of `content`).
     /// Sensitive files (see [`crate::sensitive`]) are never stored.
     pub fn update_fts(&self, path: &str, name: &str, content: &str) -> Result<()> {
         self.conn
@@ -1130,7 +1144,11 @@ impl Graph {
         }
         self.conn.execute(
             "INSERT INTO entities_fts(path, name, content) VALUES (?1, ?2, ?3)",
-            params![path, name, truncate_on_char_boundary(content, 4000)],
+            params![
+                path,
+                name,
+                truncate_on_char_boundary(content, FTS_MAX_BYTES)
+            ],
         )?;
         Ok(())
     }
@@ -1226,30 +1244,35 @@ impl Graph {
     /// Full-text search. Returns (path, rank) pairs sorted by relevance; the
     /// rank is SQLite's `bm25()`, negative, lower is better (see
     /// [`fts_relevance`]).
-    pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
-        let sanitized = query
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.') {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>();
-        let sanitized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
-        if sanitized.is_empty() {
+    ///
+    /// Each word of `query` is a quoted FTS5 phrase, so `graph.rs`,
+    /// `src/graph` or `search-mode` are searched as text instead of failing
+    /// as FTS5 syntax, and `AND`/`OR`/`NOT` in the query are plain words.
+    /// Phrases are OR-ed: a file needs any of them, and bm25 ranks files
+    /// matching more (and rarer) words first. With AND, a natural-language
+    /// query matched only files containing every word, usually none.
+    ///
+    /// `path_prefix` keeps only paths starting with it, before the `LIMIT`:
+    /// with OR-ed words, common words match files everywhere in the index,
+    /// and filtering after the limit could leave no in-scope hits.
+    pub fn fts_search(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
+        let Some(fts_query) = fts_any_term_query(query) else {
             return Ok(vec![]);
-        }
-
+        };
         let mut stmt = self.conn.prepare(
             "SELECT path, bm25(entities_fts) AS score
              FROM entities_fts
              WHERE entities_fts MATCH ?1
+               AND (?3 IS NULL OR substr(path, 1, length(?3)) = ?3)
              ORDER BY score
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![sanitized, limit as i64], |row| {
+        let rows = stmt.query_map(params![fts_query, limit as i64, path_prefix], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?;
         let results: rusqlite::Result<Vec<_>> = rows.collect();
@@ -1277,11 +1300,11 @@ impl Graph {
             .collect::<Vec<_>>()
             .join(" OR ");
         let mut stmt = self.conn.prepare(
-            "SELECT path, content FROM entities_fts WHERE entities_fts MATCH ?1
+            "SELECT path, substr(content, 1, ?3) FROM entities_fts WHERE entities_fts MATCH ?1
              UNION
-             SELECT path, content FROM entities_fts WHERE instr(lower(path), lower(?2)) > 0",
+             SELECT path, substr(content, 1, ?3) FROM entities_fts WHERE instr(lower(path), lower(?2)) > 0",
         )?;
-        let rows = stmt.query_map(params![fts_query, route], |row| {
+        let rows = stmt.query_map(params![fts_query, route, TEXT_MATCH_CHARS], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let route_lower = route.to_lowercase();
@@ -1359,13 +1382,14 @@ impl Graph {
             .map(|term| format!("\"{term}\""))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let mut sql = "SELECT path, content FROM entities_fts WHERE entities_fts MATCH ?1 UNION SELECT path, content FROM entities_fts WHERE ".to_string();
-        let mut values = vec![Value::Text(fts_query)];
+        // ?2 limits the text scanned per row (see TEXT_MATCH_CHARS).
+        let mut sql = "SELECT path, substr(content, 1, ?2) FROM entities_fts WHERE entities_fts MATCH ?1 UNION SELECT path, substr(content, 1, ?2) FROM entities_fts WHERE ".to_string();
+        let mut values = vec![Value::Text(fts_query), Value::Integer(TEXT_MATCH_CHARS)];
         for (index, term) in terms.iter().enumerate() {
             if index > 0 {
                 sql.push_str(" OR ");
             }
-            sql.push_str(&format!("instr(lower(path), ?{}) > 0", index + 2));
+            sql.push_str(&format!("instr(lower(path), ?{}) > 0", index + 3));
             values.push(Value::Text(term.clone()));
         }
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1479,6 +1503,8 @@ impl Graph {
     // ── duplicate detection ───────────────────────────────────────────────────
 
     /// Return groups of entities that share the same non-null `content_hash`.
+    /// Empty files are left out: they all share one hash (every empty
+    /// `__init__.py` would be one "duplicate" group) and are not copies.
     pub fn exact_duplicates(&self) -> Result<Vec<DuplicateGroup>> {
         // Exclude size-based pseudo-hashes: distinct large files of equal size
         // collide on them and would be reported as false duplicates.
@@ -1486,11 +1512,12 @@ impl Graph {
         let mut stmt = self.conn.prepare(
             "SELECT content_hash FROM entities
              WHERE content_hash IS NOT NULL AND content_hash NOT LIKE ?1
+               AND content_hash != ?2
              GROUP BY content_hash HAVING COUNT(*) > 1
              ORDER BY COUNT(*) DESC",
         )?;
         let hashes: Vec<String> = stmt
-            .query_map([pseudo_hash_like], |row| row.get(0))?
+            .query_map([pseudo_hash_like.as_str(), EMPTY_SHA256], |row| row.get(0))?
             .filter_map(|r| r.ok())
             .collect();
 
@@ -1587,6 +1614,19 @@ fn capture_text(entity: &Entity) -> Option<String> {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// FTS5 query matching any word of `query`, each word a quoted phrase.
+/// Words are split on whitespace and on characters other than letters,
+/// digits and `_ - / .`; `None` when no word is left.
+fn fts_any_term_query(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+        .map(|word| word.trim_matches(|c| matches!(c, '-' | '/' | '.')))
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{word}\""))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
 }
 
 /// Map an FTS5 `bm25()` rank to a relevance in `[0, 1)`, higher is better.
@@ -1855,9 +1895,90 @@ mod tests {
     }
 
     #[test]
+    fn text_matches_scan_only_the_start_of_large_files() {
+        let (g, _f) = tmp_graph();
+        let filler = "x ".repeat(TEXT_MATCH_CHARS as usize);
+        g.update_fts("/r/early.rs", "early.rs", &format!("invoice {filler}"))
+            .unwrap();
+        g.update_fts("/r/late.rs", "late.rs", &format!("{filler} invoice"))
+            .unwrap();
+        let paths: Vec<String> = g
+            .find_text_matches("invoice", None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        // FTS finds both; the literal check reads only the first
+        // TEXT_MATCH_CHARS of each, so the late mention does not count.
+        assert_eq!(paths, ["/r/early.rs"]);
+    }
+
+    #[test]
+    fn fts_query_quotes_each_word_and_matches_any() {
+        assert_eq!(
+            fts_any_term_query("graph.rs NOT src/graph, search-mode?").as_deref(),
+            Some(r#""graph.rs" OR "NOT" OR "src/graph" OR "search-mode""#)
+        );
+        assert_eq!(fts_any_term_query("  -- ./ ?! "), None);
+        assert_eq!(
+            fts_any_term_query("say \"hi\"").as_deref(),
+            Some(r#""say" OR "hi""#)
+        );
+    }
+
+    #[test]
+    fn fts_search_takes_file_names_and_natural_language() {
+        let (g, _f) = tmp_graph();
+        g.update_fts(
+            "/r/graph.rs",
+            "graph.rs",
+            "pub fn fts_search() uses bm25 ranking",
+        )
+        .unwrap();
+        g.update_fts("/r/watch.rs", "watch.rs", "the watcher skips ignored files")
+            .unwrap();
+        g.update_fts("/r/notes.md", "notes.md", "search-mode notes")
+            .unwrap();
+        let top = |q: &str| {
+            g.fts_search(q, None, 5)
+                .unwrap()
+                .first()
+                .map(|(path, _)| path.clone())
+        };
+        // These were FTS5 syntax errors.
+        assert_eq!(top("graph.rs").as_deref(), Some("/r/graph.rs"));
+        assert_eq!(top("search-mode").as_deref(), Some("/r/notes.md"));
+        assert_eq!(top("NOT bm25").as_deref(), Some("/r/graph.rs"));
+        // Not every word needs to match.
+        assert_eq!(
+            top("how does the watcher skip ignored files").as_deref(),
+            Some("/r/watch.rs")
+        );
+        assert!(g.fts_search("?!", None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fts_search_applies_the_path_prefix_before_the_limit() {
+        let (g, _f) = tmp_graph();
+        for i in 0..5 {
+            let path = format!("/other/f{i}.md");
+            g.update_fts(&path, "f.md", "files files files").unwrap();
+        }
+        g.update_fts("/proj/watch.rs", "watch.rs", "the watcher skips files")
+            .unwrap();
+        // The other files rank higher for "files" and would fill a limit of 2.
+        let hits = g.fts_search("files", Some("/proj/"), 2).unwrap();
+        assert_eq!(
+            hits.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["/proj/watch.rs"]
+        );
+        assert_eq!(g.fts_search("files", None, 2).unwrap().len(), 2);
+    }
+
+    #[test]
     fn update_fts_with_multibyte_content_does_not_panic() {
         let (g, _f) = tmp_graph();
-        let content = "日本語テスト".repeat(1000); // multi-byte, > 4000 bytes
+        let content = "日本語テスト".repeat(20_000); // multi-byte, > FTS_MAX_BYTES
         g.update_fts("a/b.rs", "b.rs", &content).unwrap();
     }
 
@@ -1966,6 +2087,23 @@ mod tests {
         assert!(
             g.exact_duplicates().unwrap().is_empty(),
             "size-based pseudo-hashes must not count as duplicates"
+        );
+    }
+
+    #[test]
+    fn exact_duplicates_ignores_empty_files() {
+        let (g, _f) = tmp_graph();
+        // Every empty file (e.g. each `__init__.py`) has the same hash.
+        for path in ["/pkg/a/__init__.py", "/pkg/b/__init__.py"] {
+            let mut e = mk_entity(path);
+            e.content_hash = Some(EMPTY_SHA256.to_string());
+            g.upsert(&e).unwrap();
+        }
+        assert!(g.exact_duplicates().unwrap().is_empty());
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(b"")),
+            EMPTY_SHA256,
+            "the constant is the hash of empty content"
         );
     }
 

@@ -31,7 +31,7 @@ from ai.embeddings.store import (
     index_files,
     update_path_in_store,
 )
-from ai.extractor.extract import extract_text
+from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS, extract_text
 from ai.freshness import file_hash, mark_no_text, no_text_map
 from ai.relations.extract import RELATIONS_VERSION, extract_relations
 from ai.relations.store import (
@@ -99,7 +99,14 @@ def get_entities(db_path: Path, path_prefixes: list[str] | None = None) -> list[
         conn.close()
 
 
+# Older versions stored only this many characters per file. A row of exactly
+# this length was most likely cut, so it is re-extracted once (no re-embedding).
+# A file whose text really is this long is re-read on every run; that is cheap.
+LEGACY_FTS_CHARS = 4000
+
+
 def get_fts_paths(db_path: Path, path_prefixes: list[str] | None = None) -> set[str]:
+    """Paths with a complete FTS row (rows cut by older versions excluded)."""
     prefixes = _normalize_prefixes(path_prefixes)
     scoped_where, scoped_params = _scoped_where(prefixes)
     # `closing` guarantees the connection is closed; the inner `conn` context
@@ -111,8 +118,8 @@ def get_fts_paths(db_path: Path, path_prefixes: list[str] | None = None) -> set[
             "path UNINDEXED, name, content)"
         )
         rows = conn.execute(
-            f"SELECT path FROM entities_fts WHERE 1=1{scoped_where}",
-            scoped_params,
+            f"SELECT path FROM entities_fts WHERE length(content) != ?{scoped_where}",
+            [LEGACY_FTS_CHARS, *scoped_params],
         ).fetchall()
     return {r["path"] for r in rows}
 
@@ -126,7 +133,7 @@ def update_fts(db_path: Path, path: str, name: str, text: str) -> None:
         conn.execute("DELETE FROM entities_fts WHERE path = ?", (path,))
         conn.execute(
             "INSERT INTO entities_fts(path, name, content) VALUES (?, ?, ?)",
-            (path, name, text[:4000]),
+            (path, name, text[:FTS_MAX_CHARS]),
         )
 
 
@@ -350,8 +357,9 @@ def run_once(
             stats["skipped"] += 1
             continue
 
-        text = extract_text(path)
-        if not text or not text.strip():
+        text = extract_text(path, max_chars=FTS_MAX_CHARS)
+        # Judged on the embedded head, as before the longer FTS text.
+        if not text or not text[:MAX_CHARS].strip():
             logger.debug("skipped (no text): %s", path)
             stats["skipped"] += 1
             # Mark/cache only files that were actually read: an unreadable or
@@ -372,7 +380,7 @@ def run_once(
             continue
 
         if needs_vector:
-            pending.append((path, text, content_hash))
+            pending.append((path, text[:MAX_CHARS], content_hash))
             if len(pending) >= VECTOR_BATCH:
                 _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
         else:

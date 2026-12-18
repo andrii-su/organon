@@ -1484,10 +1484,7 @@ impl McpService {
 
         if matches!(mode, SearchMode::Fts | SearchMode::Hybrid) {
             let graph = self.open_graph()?;
-            let mut results = graph.fts_search(query, candidate_limit)?;
-            if let Some(prefix) = path_prefix.as_deref() {
-                results.retain(|(path, _)| path.starts_with(prefix));
-            }
+            let results = graph.fts_search(query, path_prefix.as_deref(), candidate_limit)?;
             let weight = if matches!(mode, SearchMode::Hybrid) {
                 0.3
             } else {

@@ -266,7 +266,7 @@ def test_file_without_text_is_read_once_per_version(env, monkeypatch):
     _graph_upsert(env["graph"], str(empty), file_hash(str(empty)))
     reads = []
     real = fr.extract_text
-    monkeypatch.setattr(fr, "extract_text", lambda p: reads.append(p) or real(p))
+    monkeypatch.setattr(fr, "extract_text", lambda p, **kw: reads.append(p) or real(p, **kw))
 
     _search(env, "payment")
     _search(env, "payment")
