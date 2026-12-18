@@ -12,7 +12,11 @@ Notes for agents working on this repo. Keep them short and current.
   wrapper scripts `cc`/`c++`/`ar` that run `zig cc -target
   x86_64-linux-gnu.2.36` and drop `--target=*`; set `CC`, `CXX`, `AR` and
   `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` to them. A cold `cargo build
-  --tests -j2` takes about 8 minutes.
+  --tests -j2` takes about 8 minutes. Also set `CARGO_INCREMENTAL=0` and
+  `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`: with debuginfo the target dir fills the
+  10 GB volume and the linker aborts (leaving core dumps in the worktree).
+- `ci.yml` runs only on PRs to `main`: stacked PRs get only the repo-policy
+  checks until their base merges, so run the Rust checks locally for them.
 - With `CARGO_TARGET_DIR` outside the repo, set `ORGANON_PYTHON_PROJECT=<repo>`
   for `cargo test`; `tests/python_root.rs` still fails there because it needs
   the binary inside the repo (CI covers it).
