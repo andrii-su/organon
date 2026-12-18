@@ -109,7 +109,9 @@ Add this to your Claude Desktop `mcpServers` config:
      dependents.
    - `get_impact` before editing to understand blast radius. If `warnings` is
      non-empty or `index.status` is `stale`, dependents may be missing: confirm
-     with a text search before a rename or refactor.
+     with a text search before a rename or refactor. It returns 50 entries per
+     page (`limit` up to 100); `total` counts all of them, and `has_more` means
+     the next page starts at `offset` + the entries returned.
    - `get_history` to distinguish active files from stale context.
    - `build_context` for a single compact pack when starting a new task.
 

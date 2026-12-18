@@ -545,6 +545,10 @@ pub struct ImpactRequest {
     pub path: String,
     /// BFS depth for reverse-dependency traversal (default 5).
     pub depth: Option<u8>,
+    /// Max entries to return (default 50, max 100). `total` counts all.
+    pub limit: Option<usize>,
+    /// Entries to skip, for the next page when `has_more` is true.
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -560,8 +564,27 @@ pub struct ImpactResponse {
     /// Reasons the result may be incomplete (stale index, unindexed target).
     pub warnings: Vec<String>,
     pub index: IndexFreshness,
-    /// Impact entries, sorted by depth then path. Fields: path, kind, depth.
+    /// One page of impact entries, sorted by depth then path. Fields: path,
+    /// kind, depth.
     pub entries: Vec<serde_json::Value>,
+    /// More entries follow; call again with `offset` + `entries.len()`.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Default page size of `get_impact`.
+const DEFAULT_IMPACT_PAGE: usize = 50;
+
+impl ImpactResponse {
+    /// Keep entries `offset..offset + limit`; `total` and the risk fields
+    /// still describe all entries.
+    fn page(mut self, offset: usize, limit: usize) -> Self {
+        let limit = limit.clamp(1, MAX_MCP_RESULTS);
+        let end = offset.saturating_add(limit);
+        self.has_more = self.entries.len() > end;
+        self.entries = self.entries.into_iter().skip(offset).take(limit).collect();
+        self
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1079,6 +1102,7 @@ impl McpService {
             path,
             depth,
             entries: entries_json,
+            has_more: false,
         })
     }
 
@@ -2161,7 +2185,12 @@ impl OrganonMcpServer {
     ) -> Result<Json<ImpactResponse>, String> {
         self.service
             .get_impact(&req.path, req.depth.unwrap_or(5))
-            .map(Json)
+            .map(|response| {
+                Json(response.page(
+                    req.offset.unwrap_or(0),
+                    req.limit.unwrap_or(DEFAULT_IMPACT_PAGE),
+                ))
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -3330,6 +3359,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(context.budget_chars, MAX_MCP_CONTEXT_BUDGET);
+    }
+
+    #[test]
+    fn impact_pages_keep_totals_and_flag_more() {
+        let (svc, graph, _file) = temp_service();
+        graph.upsert(&test_entity("/tmp/core.rs")).unwrap();
+        for i in 0..5 {
+            graph
+                .upsert_relation(&format!("/tmp/user{i}.rs"), "/tmp/core.rs", "imports")
+                .unwrap();
+        }
+        let full = svc.get_impact("/tmp/core.rs", 1).unwrap();
+        assert_eq!(full.total, 5);
+
+        let first = full.clone().page(0, 2);
+        assert_eq!(
+            (first.entries.len(), first.has_more, first.total),
+            (2, true, 5)
+        );
+        let last = full.clone().page(4, 2);
+        assert_eq!((last.entries.len(), last.has_more), (1, false));
+        assert_eq!(last.entries[0], full.entries[4]);
+        assert!(full.page(10, 2).entries.is_empty());
     }
 
     #[test]
