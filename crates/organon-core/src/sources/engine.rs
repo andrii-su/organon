@@ -86,6 +86,9 @@ impl SyncEngine {
         let mut cursor = self.state.cursor()?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut snapshot = false;
+        // Changes whose path another object still holds; retried at the end,
+        // when deletes and moves later in the delta have freed it.
+        let mut deferred: Vec<Change> = Vec::new();
         loop {
             let page = match with_retry(opts, || source.changes(cursor.as_deref())) {
                 Err(SourceError::CursorExpired) if cursor.is_some() && !report.cursor_reset => {
@@ -106,7 +109,11 @@ impl SyncEngine {
             report.pages += 1;
             snapshot |= page.snapshot;
             for change in page.changes {
-                self.apply(change, source, opts, &mut report, &mut seen)?;
+                if let Applied::PathTaken =
+                    self.apply(&change, source, opts, &mut report, &mut seen)?
+                {
+                    deferred.push(change);
+                }
             }
             cursor = Some(page.cursor);
             if !page.has_more {
@@ -118,6 +125,14 @@ impl SyncEngine {
                 if !seen.contains(&key) {
                     self.delete(&key, &mut report)?;
                 }
+            }
+        }
+        for change in deferred {
+            if let Applied::PathTaken = self.apply(&change, source, opts, &mut report, &mut seen)? {
+                report.skipped.push(format!(
+                    "{}: path already used by another object",
+                    change_path(&change)
+                ));
             }
         }
         if let Some(cursor) = cursor {
@@ -137,52 +152,53 @@ impl SyncEngine {
 
     fn apply(
         &mut self,
-        change: Change,
+        change: &Change,
         source: &mut dyn ChangeSource,
         opts: &SyncOptions,
         report: &mut SyncReport,
         seen: &mut HashSet<String>,
-    ) -> Result<()> {
+    ) -> Result<Applied> {
         match change {
             Change::Upsert(object) => {
                 seen.insert(object.key.clone());
                 let known = self.state.get(&object.key)?;
-                self.upsert(known, object, source, opts, report)
+                self.upsert(known, None, object, source, opts, report)
             }
             Change::Rename { from_key, object } => {
                 seen.insert(object.key.clone());
-                let known = match self.state.get(&from_key)? {
-                    Some(old) => {
-                        self.state.remove(&from_key)?;
-                        Some(old)
-                    }
-                    None => self.state.get(&object.key)?,
+                // The old row goes only once the new one is stored, so a
+                // failed fetch leaves the file tracked under its old key.
+                let (known, retire) = match self.state.get(from_key)? {
+                    Some(old) => (Some(old), Some(from_key.as_str())),
+                    None => (self.state.get(&object.key)?, None),
                 };
-                self.upsert(known, object, source, opts, report)
+                self.upsert(known, retire, object, source, opts, report)
             }
-            Change::Delete { key } => self.delete(&key, report),
+            Change::Delete { key } => {
+                self.delete(key, report)?;
+                Ok(Applied::Done)
+            }
         }
     }
 
+    /// Write `object` into the mirror. `known` is the row it updates (under
+    /// its own key, or the key it was renamed from, `retire`).
     fn upsert(
         &mut self,
         known: Option<Tracked>,
-        object: RemoteObject,
+        retire: Option<&str>,
+        object: &RemoteObject,
         source: &mut dyn ChangeSource,
         opts: &SyncOptions,
         report: &mut SyncReport,
-    ) -> Result<()> {
+    ) -> Result<Applied> {
         if !is_safe_relative_path(&object.path) {
             report.skipped.push(format!("{}: unsafe path", object.path));
-            return Ok(());
+            return Ok(Applied::Done);
         }
         if let Some(owner) = self.state.by_path(&object.path)? {
             if owner.key != object.key && known.as_ref().map(|k| &k.key) != Some(&owner.key) {
-                report.skipped.push(format!(
-                    "{}: path already used by another object",
-                    object.path
-                ));
-                return Ok(());
+                return Ok(Applied::PathTaken);
             }
         }
 
@@ -198,6 +214,12 @@ impl SyncEngine {
                     .with_context(|| format!("moving {} to {}", old.path, object.path))?;
                 prune_empty_dirs(&self.mirror, &from);
                 moved = true;
+            } else if !from.exists()
+                && local_hash(&self.mirror.join(&object.path)).as_ref() == Some(&old.content_hash)
+            {
+                // An earlier sync moved the file, then stopped before
+                // recording it (a failed fetch).
+                moved = true;
             } else if from.exists() {
                 report.conflicts.push(format!(
                     "{}: edited locally; left in place, remote copy now at {}",
@@ -210,41 +232,53 @@ impl SyncEngine {
         let on_disk = local_hash(&target);
         if let Some(old) = known.as_ref() {
             if old.version == object.version && on_disk.as_deref() == Some(&old.content_hash) {
-                self.state.put(&Tracked {
-                    key: object.key.clone(),
-                    path: object.path.clone(),
-                    ..old.clone()
-                })?;
+                self.state.replace(
+                    retire,
+                    &Tracked {
+                        key: object.key.clone(),
+                        path: object.path.clone(),
+                        ..old.clone()
+                    },
+                )?;
                 if moved {
                     report.renamed += 1;
                 } else {
                     report.unchanged += 1;
                 }
-                return Ok(());
+                return Ok(Applied::Done);
             }
         }
 
-        let expected = known
-            .as_ref()
-            .filter(|k| k.path == object.path || moved)
-            .map(|k| k.content_hash.as_str());
-        self.preserve_local_edit(&target, expected, report)?;
-        let bytes = with_retry(opts, || source.fetch(&object))
+        // Fetch before touching the local file: a failed fetch then leaves
+        // no conflict copy behind, and the next sync does not make another.
+        let bytes = with_retry(opts, || source.fetch(object))
             .map_err(|e| anyhow::Error::new(e).context(format!("fetching {}", object.path)))?;
+        let new_hash = hex::encode(Sha256::digest(&bytes));
+        // A local file that already holds the new content is no conflict.
+        if on_disk.as_deref() != Some(new_hash.as_str()) {
+            let expected = known
+                .as_ref()
+                .filter(|k| k.path == object.path || moved)
+                .map(|k| k.content_hash.as_str());
+            self.preserve_local_edit(&target, expected, report)?;
+        }
         write_atomically(&target, &bytes)?;
-        self.state.put(&Tracked {
-            key: object.key.clone(),
-            path: object.path.clone(),
-            version: object.version.clone(),
-            content_hash: hex::encode(Sha256::digest(&bytes)),
-        })?;
+        self.state.replace(
+            retire,
+            &Tracked {
+                key: object.key.clone(),
+                path: object.path.clone(),
+                version: object.version.clone(),
+                content_hash: new_hash,
+            },
+        )?;
         match (known.is_some(), moved) {
             (_, true) => report.renamed += 1,
             (true, false) => report.updated += 1,
             (false, false) => report.created += 1,
         }
         debug!("synced {} ({})", object.path, object.version);
-        Ok(())
+        Ok(Applied::Done)
     }
 
     /// Keep a local edit before `target` is overwritten: a file whose hash
@@ -298,6 +332,20 @@ impl SyncEngine {
             .unwrap_or(path)
             .to_string_lossy()
             .to_string()
+    }
+}
+
+/// Outcome of applying one change.
+enum Applied {
+    Done,
+    /// Another tracked object holds the path; retry once it may be free.
+    PathTaken,
+}
+
+fn change_path(change: &Change) -> &str {
+    match change {
+        Change::Upsert(object) | Change::Rename { object, .. } => &object.path,
+        Change::Delete { key } => key,
     }
 }
 
@@ -706,5 +754,122 @@ mod tests {
             "{err:#}"
         );
         assert!(fx.waits.borrow().is_empty());
+    }
+
+    fn conflict_copies(fx: &Fx, name: &str) -> usize {
+        std::fs::read_dir(fx.path(""))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.conflict-"))
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_failed_fetch_leaves_no_conflict_copy() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let a = src.blob("a", "v1", "remote 1");
+        src.page(vec![Change::Upsert(a)], "c1", false, true);
+        fx.sync(&mut src);
+        std::fs::write(fx.path("a"), "my local edit").unwrap();
+
+        let a2 = src.blob("a", "v2", "remote 2");
+        src.page(vec![Change::Upsert(a2.clone())], "c2", false, false);
+        src.fetch_errors.push_back(SourceError::Auth("401".into()));
+        let opts = fx.opts();
+        assert!(fx.engine.sync(&mut src, &opts).is_err());
+        assert_eq!(conflict_copies(&fx, "a"), 0);
+        assert_eq!(fx.read("a").as_deref(), Some("my local edit"));
+
+        src.page(vec![Change::Upsert(a2)], "c2", false, false);
+        let r = fx.sync(&mut src);
+        assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+        assert_eq!(conflict_copies(&fx, "a"), 1);
+        assert_eq!(fx.read("a").as_deref(), Some("remote 2"));
+    }
+
+    #[test]
+    fn a_local_copy_of_the_new_content_is_no_conflict() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let a = src.blob("a", "v1", "remote 1");
+        src.page(vec![Change::Upsert(a)], "c1", false, true);
+        fx.sync(&mut src);
+        // The same edit made locally and upstream (e.g. a `git pull` elsewhere).
+        std::fs::write(fx.path("a"), "remote 2").unwrap();
+        let a2 = src.blob("a", "v2", "remote 2");
+        src.page(vec![Change::Upsert(a2)], "c2", false, false);
+        let r = fx.sync(&mut src);
+        assert!(r.conflicts.is_empty(), "{:?}", r.conflicts);
+        assert_eq!(conflict_copies(&fx, "a"), 0);
+        assert_eq!(r.updated, 1);
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_old_row() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let old = src.blob("old", "v1", "one");
+        src.page(vec![Change::Upsert(old)], "c1", false, true);
+        fx.sync(&mut src);
+
+        // Renamed and changed: the move happens, then the fetch fails.
+        src.blobs
+            .insert(("new".into(), "v2".into()), b"two".to_vec());
+        let rename = Change::Rename {
+            from_key: "old".into(),
+            object: obj("new", "new", "v2"),
+        };
+        src.page(vec![rename.clone()], "c2", false, false);
+        src.fetch_errors.push_back(SourceError::Auth("401".into()));
+        let opts = fx.opts();
+        assert!(fx.engine.sync(&mut src, &opts).is_err());
+        assert!(fx.engine.state.get("old").unwrap().is_some());
+
+        // The retried page still finds the old row and finishes the rename.
+        src.page(vec![rename], "c2", false, false);
+        let r = fx.sync(&mut src);
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert!(r.conflicts.is_empty(), "{:?}", r.conflicts);
+        assert_eq!(r.renamed, 1);
+        assert_eq!(fx.read("new").as_deref(), Some("two"));
+        assert!(fx.engine.state.get("old").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_path_freed_later_in_the_delta_is_used() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        // An id-keyed source: `b` moves onto the path `a` held, and the
+        // delete of `a` comes after it.
+        let a = src.blob("a", "v1", "a");
+        let b = src.blob("b", "v1", "b");
+        src.page(
+            vec![Change::Upsert(a), Change::Upsert(b)],
+            "c1",
+            false,
+            true,
+        );
+        fx.sync(&mut src);
+        src.blobs.insert(("b".into(), "v1".into()), b"b".to_vec());
+        src.page(
+            vec![
+                Change::Upsert(obj("b", "a", "v1")),
+                Change::Delete { key: "a".into() },
+            ],
+            "c2",
+            false,
+            false,
+        );
+        let r = fx.sync(&mut src);
+        assert!(r.skipped.is_empty(), "{:?}", r.skipped);
+        assert_eq!((r.renamed, r.deleted), (1, 1), "{r:?}");
+        assert_eq!(fx.read("a").as_deref(), Some("b"));
+        assert!(fx.read("b").is_none());
     }
 }
