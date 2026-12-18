@@ -303,7 +303,7 @@ pub(crate) enum Cmd {
 
     /// Mirror change sources (git refs, WebDAV, S3) configured as [[sources]]
     #[command(
-        after_long_help = "Examples:\n  organon source list\n  organon source sync\n  organon source sync notes --json\n\nIndex a mirror like any directory: add it to [watch].roots or run `organon watch <mirror>`."
+        after_long_help = "Examples:\n  organon source list\n  organon source sync\n  organon source sync notes --json\n  organon source status\n  organon source sync notes --allow-mass-delete\n\nIndex a mirror like any directory: add it to [watch].roots or run `organon watch <mirror>`."
     )]
     Source {
         #[command(subcommand)]
@@ -320,6 +320,17 @@ pub(crate) enum SourceCmd {
     },
     /// Pull changes since the last sync into the mirrors
     Sync {
+        /// Only this source (default: all)
+        name: Option<String>,
+        /// Apply deletes the guard held back: a listing with no objects, or
+        /// one removing more than max_delete_percent of the mirror
+        #[arg(long)]
+        allow_mass_delete: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how the last sync of each source ended, held deletes included
+    Status {
         /// Only this source (default: all)
         name: Option<String>,
         #[arg(long)]
