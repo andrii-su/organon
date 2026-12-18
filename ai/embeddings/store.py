@@ -1,6 +1,7 @@
 """Local vector store using fastembed + lancedb."""
 
 import logging
+import math
 import os
 import threading
 import time
@@ -14,13 +15,32 @@ from ai.common.sensitive import is_sensitive
 
 logger = logging.getLogger(__name__)
 
-TABLE_NAME = "entities"
+# One row per chunk of a file (several rows share a path).
+TABLE_NAME = "chunks"
+# Older versions kept one vector per file, of its first ~512 tokens only, in
+# this table. It is dropped when the chunk table is created, so every file is
+# embedded again on the next index run.
+LEGACY_TABLE_NAME = "entities"
 
 # BAAI/bge-small-en-v1.5 — 384 dims, ~130MB, fast on CPU
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 EMBED_DIM = 384
 # Texts per ONNX call when embedding a batch of files.
 EMBED_BATCH = 16
+
+# A file is embedded as overlapping chunks, so a topic deep inside a large
+# file is found: the model reads only the first 512 tokens of each text, and
+# one vector per file described its head only. A chunk is about 400 tokens of
+# code; the overlap keeps a definition that crosses a chunk border whole in
+# one of the two chunks. Search ranks a file by its best chunk.
+CHUNK_CHARS = 1_500
+CHUNK_OVERLAP = 200
+# Chunks embedded per file (about 125,000 characters); the rest of a larger
+# file is still found by full-text search.
+MAX_CHUNKS = 96
+# Nearest rows fetched per wanted file: several chunks of one file can be
+# among the nearest rows, and they collapse into one hit.
+CHUNK_FANOUT = 8
 
 _model = None  # lazy singleton
 _model_name = None
@@ -87,7 +107,46 @@ def _get_table(db_path: str | None = None):
                 pa.field("indexed_at", pa.int64()),
             ]
         )
-        return db.create_table(TABLE_NAME, schema=schema)
+        # exist_ok: a search refresh and the indexer may create it at once.
+        table = db.create_table(TABLE_NAME, schema=schema, exist_ok=True)
+        try:
+            db.open_table(LEGACY_TABLE_NAME)
+        except Exception:
+            return table
+        logger.info(
+            "dropping the one-vector-per-file table '%s': files are embedded "
+            "again, in chunks, on the next index run",
+            LEGACY_TABLE_NAME,
+        )
+        db.drop_table(LEGACY_TABLE_NAME)
+        return table
+
+
+def chunk_text(text: str) -> list[str]:
+    """Split ``text`` into overlapping chunks to embed, at most ``MAX_CHUNKS``.
+
+    Chunks end after a newline where one falls past the overlap, so lines stay
+    whole; a longer line is cut. Each chunk after the first starts with the
+    last ``CHUNK_OVERLAP`` characters of the previous one (from a line start
+    when there is one). Whitespace-only chunks are left out.
+    """
+    chunks: list[str] = []
+    start = 0
+    while start < len(text) and len(chunks) < MAX_CHUNKS:
+        end = min(start + CHUNK_CHARS, len(text))
+        if end < len(text):
+            newline = text.rfind("\n", start + CHUNK_OVERLAP + 1, end)
+            if newline != -1:
+                end = newline + 1
+        if text[start:end].strip():
+            chunks.append(text[start:end])
+        if end == len(text):
+            break
+        # end > start + CHUNK_OVERLAP, so the next start moves forward.
+        overlap_start = end - CHUNK_OVERLAP
+        newline = text.find("\n", overlap_start, end - 1)
+        start = newline + 1 if newline != -1 else overlap_start
+    return chunks
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -115,7 +174,9 @@ def index_file(path: str, text: str, content_hash: str, db_path: str | None = No
 
 
 def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -> int:
-    """Embed and store ``(path, text, content_hash)`` items; return how many were written.
+    """Embed and store ``(path, text, content_hash)`` items; return how many files were written.
+
+    Each file is stored as one row per chunk (see `chunk_text`).
 
     One embedding call and one table write for the whole batch: every LanceDB
     write adds a data fragment, and many small fragments slow down search.
@@ -140,7 +201,7 @@ def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -
         for path, (_text, content_hash) in latest.items()
     ]
     try:
-        existing = table.search().where(_where_any(pairs)).limit(len(pairs)).to_list()
+        existing = table.search().where(_where_any(pairs)).limit(len(pairs) * MAX_CHUNKS).to_list()
         for row in existing:
             if latest.get(row["path"], (None, None))[1] == row["content_hash"]:
                 logger.debug("index_files: already indexed: %s", row["path"])
@@ -157,22 +218,30 @@ def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -
     except Exception as e:
         logger.debug("index_files: delete failed (ok if new): %s", e)
 
-    vectors = embed_texts([text for text, _hash in latest.values()])
+    chunks = [
+        (path, content_hash, chunk)
+        for path, (text, content_hash) in latest.items()
+        for chunk in chunk_text(text)
+    ]
+    if not chunks:
+        return 0
+    vectors = embed_texts([chunk for _path, _hash, chunk in chunks])
     now = int(time.time())
     table.add(
         [
             {
                 "path": path,
                 "content_hash": content_hash,
-                "text_preview": text[:500].replace("\n", " "),
+                "text_preview": chunk[:500].replace("\n", " "),
                 "vector": vector,
                 "indexed_at": now,
             }
-            for (path, (text, content_hash)), vector in zip(latest.items(), vectors, strict=True)
+            for (path, content_hash, chunk), vector in zip(chunks, vectors, strict=True)
         ]
     )
-    logger.debug("index_files: wrote %d row(s)", len(paths))
-    return len(paths)
+    written = len({path for path, _hash, _chunk in chunks})
+    logger.debug("index_files: wrote %d file(s), %d chunk(s)", written, len(chunks))
+    return written
 
 
 def compact(db_path: str | None = None) -> None:
@@ -195,6 +264,8 @@ def search(
 ) -> list[dict[str, Any]]:
     """Semantic search. Returns list of {path, score, text_preview, content_hash}.
 
+    A file scores as its best chunk; ``text_preview`` is the start of that chunk.
+
     Args:
         query: Natural language query.
         limit: Max results returned.
@@ -216,9 +287,10 @@ def _vector_query(
 
     The scope is a prefilter, so a small scope inside a large index still gets
     its own nearest rows (filtering the global nearest rows afterwards could
-    leave none). Over-fetches by one for the excluded path.
+    leave none). Fetches ``CHUNK_FANOUT`` rows per wanted file, plus one file
+    for the excluded path, since a file's chunks collapse into one hit.
     """
-    fetch_limit = limit + (1 if exclude else 0)
+    fetch_limit = (limit + (1 if exclude else 0)) * CHUNK_FANOUT
     query = table.search(vector)
     if path_prefix:
         query = query.where(_where_path_starts_with(path_prefix), prefilter=True)
@@ -241,8 +313,10 @@ def _vector_query(
 def _newest_per_path(rows: list[dict]) -> list[dict]:
     """Keep one row per path: the one with the newest ``indexed_at``.
 
-    Concurrent writers (indexer, search refresh) can briefly leave two rows for
-    one path; the newest is the current one. Order of first appearance is kept.
+    Concurrent writers (indexer, search refresh) can briefly leave two versions
+    of one path; the newest is the current one. Among rows of one version (the
+    chunks of a file) the first wins, which in search results is the nearest.
+    Order of first appearance is kept.
     """
     best: dict[str, dict] = {}
     order: list[str] = []
@@ -256,11 +330,16 @@ def _newest_per_path(rows: list[dict]) -> list[dict]:
     return [best[path] for path in order]
 
 
+def _all_rows(table) -> int:
+    """Row limit that reads the whole table (a file has one row per chunk)."""
+    return max(table.count_rows(), 1)
+
+
 def get_indexed_hashes(db_path: str | None = None) -> set[str]:
     """Return all content_hashes currently in the vector store."""
     try:
         table = _get_table(db_path)
-        rows = table.search().select(["content_hash"]).limit(100_000).to_list()
+        rows = table.search().select(["content_hash"]).limit(_all_rows(table)).to_list()
         hashes = {r["content_hash"] for r in rows}
         logger.debug("get_indexed_hashes: %d hashes", len(hashes))
         return hashes
@@ -274,7 +353,10 @@ def get_all_entries(db_path: str | None = None) -> list[dict]:
     try:
         table = _get_table(db_path)
         rows = (
-            table.search().select(["path", "content_hash", "indexed_at"]).limit(100_000).to_list()
+            table.search()
+            .select(["path", "content_hash", "indexed_at"])
+            .limit(_all_rows(table))
+            .to_list()
         )
         return [
             {"path": r["path"], "content_hash": r["content_hash"]} for r in _newest_per_path(rows)
@@ -292,14 +374,15 @@ def search_by_path(
 ) -> list[dict[str, Any]]:
     """Find files similar to `path` using its existing vector embedding.
 
-    The file must already be indexed. Returns list of
-    {path, score, text_preview, content_hash}, excluding the query file itself.
+    The file must already be indexed; its chunk vectors are averaged into one
+    query vector. Returns list of {path, score, text_preview, content_hash},
+    excluding the query file itself.
     """
     logger.debug("search_by_path: %r limit=%d prefix=%r", path, limit, path_prefix)
     table = _get_table(db_path)
 
     try:
-        rows = table.search().where(_where_equals("path", path)).limit(1).to_list()
+        rows = table.search().where(_where_equals("path", path)).limit(2 * MAX_CHUNKS).to_list()
     except Exception as e:
         logger.warning("search_by_path: lookup failed for %s: %s", path, e)
         return []
@@ -308,14 +391,24 @@ def search_by_path(
         logger.info("search_by_path: path not indexed: %s", path)
         return []
 
-    vector = rows[0]["vector"]
+    newest = max(row.get("indexed_at") or 0 for row in rows)
+    vector = _mean_vector(
+        [list(row["vector"]) for row in rows if (row.get("indexed_at") or 0) == newest]
+    )
     results = _vector_query(table, vector, limit, path_prefix, exclude=path)
     logger.debug("search_by_path: %d results", len(results))
     return results
 
 
+def _mean_vector(vectors: list[list[float]]) -> list[float]:
+    """Average of ``vectors``, scaled to unit length (the model's vectors are)."""
+    mean = [sum(column) / len(vectors) for column in zip(*vectors, strict=True)]
+    norm = math.sqrt(sum(x * x for x in mean))
+    return [x / norm for x in mean] if norm else mean
+
+
 def update_path_in_store(old_path: str, new_path: str, db_path: str | None = None) -> bool:
-    """Update the path field for a lancedb row whose path == old_path.
+    """Update the path field of every lancedb row (chunk) whose path == old_path.
 
     Returns True if the update succeeded, False otherwise.
     """

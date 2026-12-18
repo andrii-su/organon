@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from ai.embeddings.store import EMBED_DIM, _get_table, get_all_entries
-from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS
+from ai.extractor.extract import FTS_MAX_CHARS
 from ai.indexer import (
     LEGACY_FTS_CHARS,
     _readable_file,
@@ -535,7 +535,8 @@ def test_run_once_backfills_fts_when_vectors_already_exist(tmp_db):
     assert stats["indexed"] == 0
 
 
-def test_run_once_indexes_long_text_for_search_but_embeds_the_head(tmp_db):
+def test_run_once_indexes_and_embeds_the_long_text(tmp_db):
+    """The store embeds the text in chunks, so the indexer passes all of it."""
     long_text = "head " + "filler " * 10_000 + "deep_identifier_at_the_end"
     with (
         patch("ai.indexer.extract_text", return_value=long_text) as mock_extract,
@@ -548,7 +549,7 @@ def test_run_once_indexes_long_text_for_search_but_embeds_the_head(tmp_db):
 
     assert mock_extract.call_args.kwargs == {"max_chars": FTS_MAX_CHARS}
     embedded = mock_index.call_args.args[0][0][1]
-    assert len(embedded) == MAX_CHARS
+    assert embedded == long_text
     conn = sqlite3.connect(str(tmp_db))
     found = conn.execute(
         "SELECT path FROM entities_fts WHERE entities_fts MATCH 'deep_identifier_at_the_end'"

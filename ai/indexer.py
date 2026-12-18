@@ -380,7 +380,7 @@ def run_once(
             continue
 
         if needs_vector:
-            pending.append((path, text[:MAX_CHARS], content_hash))
+            pending.append((path, text, content_hash))
             if len(pending) >= VECTOR_BATCH:
                 _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
         else:

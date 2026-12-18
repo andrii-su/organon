@@ -391,6 +391,8 @@ Config lives at `~/.organon/config.toml` (write defaults with `organon init`). K
 | `ORGANON_UV` | Path to `uv` for non-standard installs |
 
 Defaults: `dormant_days=30`, `archive_days=90`, embed model `BAAI/bge-small-en-v1.5`, hybrid score `0.3 * fts + 0.7 * vector`.
+Each file is embedded as overlapping chunks of ~1,500 characters (up to
+~125,000 characters of a file); a file scores as its best chunk.
 
 To keep the watcher running across logins, set absolute directories in
 `[watch].roots` and run `organon daemon autostart install`. This installs a
