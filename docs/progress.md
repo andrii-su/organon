@@ -114,6 +114,11 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 - Should agent edits in a source mirror ever be pushed back? The design is
   read-only (the source wins, local edits kept as `.conflict-*` copies).
   Recommendation: stay read-only until there is a concrete two-way use case.
+- MCP tools silently ignore unknown arguments: `build_context` with
+  `budget: 2000` (the field is `budget_chars`) returned the default 12k
+  characters with no hint. Recommendation: `#[serde(deny_unknown_fields)]`
+  on the request structs, so the error lists the valid fields and the agent
+  can retry. It changes behaviour for every tool, so I left it for you.
 - `prepare_edit` paths are relative to the session scope. Should all tools
   return scope-relative paths (fewer tokens) behind an opt-in flag first?
   Recommendation: yes, opt-in `relative_paths` per session, default later.
