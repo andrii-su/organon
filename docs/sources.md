@@ -155,6 +155,18 @@ Notes per provider, from their docs:
   restored and show up as skipped; a mirrored copy stays in place.
   Temporary STS credentials (session tokens) are not supported yet.
   ([curl --aws-sigv4](https://curl.se/docs/manpage.html#--aws-sigv4))
+  Checked against a real SigV4 server, `rclone serve s3` (rclone v1.76.1;
+  MinIO no longer ships binaries):
+
+  ```bash
+  rclone serve s3 --addr 127.0.0.1:9123 --auth-key KEY,SECRET \
+    --dir-cache-time 0s ./data        # ./data/<bucket>/...
+  # [[sources]] kind = "s3", url = "http://127.0.0.1:9123/<bucket>"
+  ```
+
+  Results: a key with spaces and `+`; 1,103 keys in two pages; updates and
+  deletes; a no-op sync; `prefix`; a wrong secret giving
+  `authentication failed: HTTP 403 SignatureDoesNotMatch`.
 - **Google Drive.** Start from `changes.getStartPageToken`, page
   `changes.list` with `nextPageToken`, store `newStartPageToken` from the last
   page. 403 `userRateLimitExceeded` / `rateLimitExceeded` and 429 mean back off.
