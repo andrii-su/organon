@@ -257,7 +257,8 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 | `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits |
 | `get_history` | Lifecycle and content-change history for a file |
 | `query_history_events` | File events, newest first, between UTC dates or since a time; cursor-paged |
-| `get_file_content` | Read file text or a line window; large files are capped (20k chars by default) with `next_start_line` |
+| `find_symbol` | Where a function, class, struct or type is defined: `file:line` and its body, test code last |
+| `get_file_content` | Read file text, a line window, or one definition (`symbol`); large files are capped (6k chars by default) with `next_start_line` and a hint |
 | `build_context` | Compact, ranked context pack for a task |
 | `find_duplicates` | Files sharing an identical content hash |
 | `list_by_lifecycle` | Files filtered by lifecycle state |

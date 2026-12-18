@@ -37,12 +37,21 @@ use serde::{Deserialize, Serialize};
 pub mod bridge;
 pub mod content;
 pub mod prepare;
+pub mod symbols;
 use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
 pub use content::FileContent;
 use content::WindowRequest;
 pub use prepare::{PrepareEditRequest, PrepareEditResponse};
 
 const MAX_MCP_RESULTS: usize = 100;
+/// Files whose indexed text best matches a symbol name that are read for
+/// its definition.
+const SYMBOL_CANDIDATES: usize = 300;
+/// Indexed code files read when the full-text index finds no definition
+/// (files beyond it are not searched).
+const SYMBOL_FALLBACK_FILES: usize = 2_000;
+/// Most definitions `find_symbol` returns.
+const MAX_SYMBOL_RESULTS: usize = 20;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
 const MAX_MCP_GRAPH_DEPTH: u8 = 5;
 /// How long an index freshness check is reused across requests.
@@ -573,11 +582,60 @@ pub struct GetFileContentRequest {
     pub start_line: Option<usize>,
     /// Last line to return, inclusive (default: end of file).
     pub end_line: Option<usize>,
-    /// Character cap (default 20000, max 100000). The window ends at a whole
+    /// Character cap (default 6000, max 100000). The window ends at a whole
     /// line; `next_start_line` says where to continue.
     pub max_chars: Option<usize>,
     /// Prefix lines with their number and a tab (default false).
     pub line_numbers: Option<bool>,
+    /// Return only this function, class, struct, ... (its first definition
+    /// in the file) instead of a line range.
+    pub symbol: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindSymbolRequest {
+    /// Exact identifier: function, method, class, struct, enum, trait,
+    /// type, constant (`search_entities`, `TimestampSigner`).
+    pub name: String,
+    /// Only this kind: function, class, struct, enum, union, trait,
+    /// interface, type, module, macro, constant, variable (locals such as
+    /// `let x` are left out unless asked for).
+    pub kind: Option<String>,
+    /// Only files under this path (default: the session scope).
+    pub path_prefix: Option<String>,
+    /// Most definitions to return (default 5, max 20).
+    pub limit: Option<usize>,
+}
+
+/// One definition found by `find_symbol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SymbolDefinition {
+    pub path: String,
+    /// Line of the definition keyword, 1-based.
+    pub line: usize,
+    /// First and last line of `body` (doc comments and attributes above
+    /// `line` are included).
+    pub start_line: usize,
+    pub end_line: usize,
+    /// function | class | struct | enum | union | trait | interface | type
+    /// | module | macro | constant | variable
+    pub kind: String,
+    pub body: String,
+    /// The body was cut; read on with get_file_content from `next_start_line`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_start_line: Option<usize>,
+    /// In a test file or a Rust `#[cfg(test)]` module.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_test: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindSymbolResponse {
+    pub items: Vec<SymbolDefinition>,
+    /// Definitions found, before `limit`.
+    pub total: usize,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1726,6 +1784,116 @@ impl McpService {
             .ok_or_else(|| anyhow::anyhow!("extracted text of {path} is not valid UTF-8"))
     }
 
+    /// Definitions of `name` in indexed files within the scope, best first:
+    /// files whose indexed text ranks highest for the name, test code last.
+    /// When the full-text index finds no definition, up to
+    /// [`SYMBOL_FALLBACK_FILES`] indexed code files in scope are read.
+    pub fn find_symbol(
+        &self,
+        name: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<FindSymbolResponse> {
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            bail!("name must be one identifier, e.g. search_entities");
+        }
+        let prefix = self.effective_prefix(path_prefix)?;
+        let graph = self.open_graph()?;
+        let wanted = |path: &str| {
+            prefix
+                .as_deref()
+                .is_none_or(|p| path_within_prefix(path, p))
+                && !organon_core::sensitive::is_sensitive(Path::new(path))
+        };
+        let definitions_in = |paths: Vec<String>| -> Vec<SymbolDefinition> {
+            let mut found: Vec<SymbolDefinition> = paths
+                .into_iter()
+                .filter(|path| wanted(path))
+                .flat_map(|path| {
+                    symbols::file_definitions(Path::new(&path), name)
+                        .into_iter()
+                        // Locals (`let`, `var`) only when asked for: they crowd out
+                        // the function or type an agent looks for.
+                        .filter(|d| kind.map_or(d.kind != "variable", |k| d.kind == k))
+                        .map(move |d| SymbolDefinition {
+                            path: path.clone(),
+                            line: d.line,
+                            start_line: d.start_line,
+                            end_line: d.end_line,
+                            kind: d.kind.to_string(),
+                            body: d.body,
+                            truncated: d.next_start_line.is_some(),
+                            next_start_line: d.next_start_line,
+                            in_test: d.in_test || organon_core::related::is_likely_test_path(&path),
+                        })
+                })
+                .collect();
+            // Stable: keeps the rank order within each group.
+            found.sort_by_key(|d| d.in_test);
+            found
+        };
+        let ranked = graph
+            .fts_search(name, prefix.as_deref(), SYMBOL_CANDIDATES)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let mut found = definitions_in(ranked);
+        if found.is_empty() {
+            let code_files = graph
+                .all()?
+                .into_iter()
+                .map(|entity| entity.path)
+                .filter(|path| wanted(path) && symbols::is_code_file(Path::new(path)))
+                .take(SYMBOL_FALLBACK_FILES)
+                .collect();
+            found = definitions_in(code_files);
+        }
+        let total = found.len();
+        found.truncate(limit.clamp(1, MAX_SYMBOL_RESULTS));
+        Ok(FindSymbolResponse {
+            items: found,
+            total,
+        })
+    }
+
+    /// The first definition of `symbol` in the file at `path`, as a window
+    /// (doc comments included), up to `req.max_chars`.
+    pub fn get_symbol_window(
+        &self,
+        path: &str,
+        symbol: &str,
+        req: WindowRequest,
+    ) -> Result<FileContent> {
+        let resolved = self.resolve_path(path);
+        self.ensure_in_scope(&resolved)?;
+        if organon_core::sensitive::is_sensitive(Path::new(&resolved)) {
+            bail!("content withheld: {resolved} is a sensitive file (secrets or keys)");
+        }
+        let definitions = symbols::file_definitions(Path::new(&resolved), symbol.trim());
+        // A function or type before a local of the same name.
+        let Some(definition) = definitions
+            .iter()
+            .find(|d| d.kind != "variable")
+            .or(definitions.first())
+        else {
+            bail!("no definition of {symbol} in {resolved}; find_symbol searches all files");
+        };
+        self.get_file_window(
+            &resolved,
+            WindowRequest {
+                start_line: definition.start_line,
+                end_line: Some(definition.block_end_line),
+                ..req
+            },
+        )
+    }
+
     pub fn entities_resource(&self) -> Result<String> {
         let mut rows: Vec<_> = self
             .open_graph()?
@@ -2291,7 +2459,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Read a file's text (PDFs are extracted), whole or as a line window: start_line/end_line (1-based, inclusive), max_chars (default 20000). If `truncated`, continue from `next_start_line`. Sensitive files are withheld."
+        description = "Read a file's text (PDFs are extracted), whole, as a line window (start_line/end_line, 1-based, inclusive) or one function/class/struct (`symbol`), up to max_chars (default 6000). If `truncated`, `hint` says how to get the rest. Sensitive files are withheld."
     )]
     async fn get_file_content(
         &self,
@@ -2303,8 +2471,28 @@ impl OrganonMcpServer {
             max_chars: req.max_chars.unwrap_or(content::DEFAULT_MAX_CHARS),
             line_numbers: req.line_numbers.unwrap_or(false),
         };
+        match req.symbol.as_deref() {
+            Some(symbol) => self.service.get_symbol_window(&req.path, symbol, window),
+            None => self.service.get_file_window(&req.path, window),
+        }
+        .map(Json)
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        description = "Where is a function, class, struct, enum, trait or type defined? Returns each definition's file:line and its body (doc comments included, up to 120 lines or 6000 chars), best first, test code last. `name` is one exact identifier; `kind` and `path_prefix` narrow it. Rust, Python, JS/TS, Go and Kotlin; in other languages only keyword definitions (`class`, `interface`, `enum`)."
+    )]
+    async fn find_symbol(
+        &self,
+        Parameters(req): Parameters<FindSymbolRequest>,
+    ) -> Result<Json<FindSymbolResponse>, String> {
         self.service
-            .get_file_window(&req.path, window)
+            .find_symbol(
+                &req.name,
+                req.kind.as_deref(),
+                req.path_prefix.as_deref(),
+                req.limit.unwrap_or(5),
+            )
             .map(Json)
             .map_err(|e| e.to_string())
     }
@@ -2855,6 +3043,102 @@ mod tests {
         let mut config = OrgConfig::default();
         config.indexer.db_path = path.display().to_string();
         (McpService::new(path, config), graph, file)
+    }
+
+    /// Writes `files` (name, text) under `dir` and indexes them; with
+    /// `fts: false` only the entity is stored (no full-text row).
+    fn indexed_files(graph: &Graph, dir: &Path, files: &[(&str, &str)], fts: bool) -> Vec<String> {
+        files
+            .iter()
+            .map(|(name, text)| {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                let path = path.to_string_lossy().into_owned();
+                graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+                if fts {
+                    graph.update_fts(&path, name, text).unwrap();
+                }
+                path
+            })
+            .collect()
+    }
+
+    #[test]
+    fn find_symbol_returns_definitions_with_bodies_tests_last() {
+        let (svc, graph, _db) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let paths = indexed_files(
+            &graph,
+            &root,
+            &[
+                ("tests/search_test.rs", "fn search_entities() {}\n"),
+                ("src/caller.rs", "fn main() { search_entities(); }\n"),
+                (
+                    "src/search.rs",
+                    "/// Searches.\npub fn search_entities(q: &str) -> usize {\n    q.len()\n}\n",
+                ),
+            ],
+            true,
+        );
+
+        let found = svc.find_symbol("search_entities", None, None, 5).unwrap();
+        assert_eq!(found.total, 2, "{found:?}");
+        let first = &found.items[0];
+        assert_eq!(first.path, paths[2]);
+        assert_eq!((first.line, first.start_line, first.end_line), (2, 1, 4));
+        assert_eq!(first.kind, "function");
+        assert!(first.body.contains("q.len()") && !first.in_test);
+        assert!(found.items[1].in_test && found.items[1].path == paths[0]);
+
+        assert!(svc
+            .find_symbol("search_entities", Some("struct"), None, 5)
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(svc.find_symbol("not an identifier", None, None, 5).is_err());
+    }
+
+    #[test]
+    fn find_symbol_reads_code_files_the_full_text_index_missed() {
+        let (svc, graph, _db) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let paths = indexed_files(
+            &graph,
+            &root,
+            &[("big.py", "class Store:\n    pass\n")],
+            false,
+        );
+        let found = svc.find_symbol("Store", None, None, 5).unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(
+            (found.items[0].path.as_str(), found.items[0].kind.as_str()),
+            (paths[0].as_str(), "class")
+        );
+    }
+
+    #[test]
+    fn get_file_content_returns_one_symbol() {
+        let (svc, _graph, _db) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(
+            &file,
+            "fn a() {}\n\n/// Doc.\nfn get_impact() {\n    1\n}\n\nfn b() {}\n",
+        )
+        .unwrap();
+        let path = file.to_string_lossy();
+        let window = svc
+            .get_symbol_window(&path, "get_impact", WindowRequest::default())
+            .unwrap();
+        assert_eq!(window.content, "/// Doc.\nfn get_impact() {\n    1\n}\n");
+        assert_eq!((window.start_line, window.end_line), (3, 6));
+        let missing = svc
+            .get_symbol_window(&path, "nope", WindowRequest::default())
+            .unwrap_err();
+        assert!(missing.to_string().contains("find_symbol"), "{missing}");
     }
 
     #[test]
