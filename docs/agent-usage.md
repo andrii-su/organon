@@ -84,12 +84,13 @@ Add this to your Claude Desktop `mcpServers` config:
 | `search_files` | Semantic + keyword search over indexed files |
 | `get_entity` | Retrieve a single entity (function, class, module, etc.) |
 | `get_graph` | Return graph edges for a file or entity |
-| `get_file_content` | Read file text, whole or as a line window (`start_line`, `end_line`, `max_chars`); reports `truncated` and `next_start_line` |
+| `find_symbol` | Definitions of one identifier (`name`, optional `kind`, `path_prefix`, `limit`): path, line and body (up to 120 lines or 6,000 chars), test code last. Rust, Python, JS/TS, Go and Kotlin; elsewhere only keyword definitions such as `class` |
+| `get_file_content` | Read file text, whole, as a line window (`start_line`, `end_line`, `max_chars`) or one definition (`symbol`); 6,000 chars by default, then `truncated`, `next_start_line` and a `hint` |
 | `build_context` | Assemble a compact context pack for a task description |
 | `find_duplicates` | Identify exact duplicate groups |
-| `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime |
+| `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime; in a source mirror, `source` and each event's `source_revision` / `source_author` |
 | `get_impact` | Reverse-dependency impact for a file |
-| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits; paths relative to the scope |
+| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits, and for a mirrored file its `source` (revision, author) with a warning; paths relative to the scope |
 | `list_saved_queries` | List persisted named queries |
 | `run_saved_query` | Execute a named query |
 | `list_by_lifecycle` | Filter entities by lifecycle state (active, stale, archived) |
@@ -103,7 +104,10 @@ Add this to your Claude Desktop `mcpServers` config:
 4. The agent then works through the MCP tools:
    - `search_files` to find relevant code.
    - `get_entity` and `get_graph` to understand entry points and dependencies.
-   - `get_file_content` to read the actual source.
+   - `find_symbol` when you know the name of a function or class: its
+     definition in one call, instead of a search and a whole-file read.
+   - `get_file_content` to read the actual source; pass `symbol` for one
+     function or class.
    - `prepare_edit` before editing a file: one short answer with impact,
      related tests and recent commits. Use `get_impact` for the full list of
      dependents.

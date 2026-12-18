@@ -37,12 +37,21 @@ use serde::{Deserialize, Serialize};
 pub mod bridge;
 pub mod content;
 pub mod prepare;
+pub mod symbols;
 use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
 pub use content::FileContent;
 use content::WindowRequest;
 pub use prepare::{PrepareEditRequest, PrepareEditResponse};
 
 const MAX_MCP_RESULTS: usize = 100;
+/// Files whose indexed text best matches a symbol name that are read for
+/// its definition.
+const SYMBOL_CANDIDATES: usize = 300;
+/// Indexed code files read when the full-text index finds no definition
+/// (files beyond it are not searched).
+const SYMBOL_FALLBACK_FILES: usize = 2_000;
+/// Most definitions `find_symbol` returns.
+const MAX_SYMBOL_RESULTS: usize = 20;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
 const MAX_MCP_GRAPH_DEPTH: u8 = 5;
 /// How long an index freshness check is reused across requests.
@@ -88,10 +97,13 @@ pub struct SearchExplanation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fts_contribution: Option<f64>,
     /// Query terms (lowercase) found verbatim in the file path
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_terms: Vec<String>,
     /// True when at least one query term appears in the file path
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_match: bool,
-    /// Content snippet stored in the vector index
+    /// Content snippet stored in the vector index (internal: used by
+    /// `build_context`, left out of `search_files` answers)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_preview: Option<String>,
     /// 2–5 human-readable reason lines
@@ -577,11 +589,60 @@ pub struct GetFileContentRequest {
     pub start_line: Option<usize>,
     /// Last line to return, inclusive (default: end of file).
     pub end_line: Option<usize>,
-    /// Character cap (default 20000, max 100000). The window ends at a whole
+    /// Character cap (default 6000, max 100000). The window ends at a whole
     /// line; `next_start_line` says where to continue.
     pub max_chars: Option<usize>,
     /// Prefix lines with their number and a tab (default false).
     pub line_numbers: Option<bool>,
+    /// Return only this function, class, struct, ... (its first definition
+    /// in the file) instead of a line range.
+    pub symbol: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FindSymbolRequest {
+    /// Exact identifier: function, method, class, struct, enum, trait,
+    /// type, constant (`search_entities`, `TimestampSigner`).
+    pub name: String,
+    /// Only this kind: function, class, struct, enum, union, trait,
+    /// interface, type, module, macro, constant, variable (locals such as
+    /// `let x` are left out unless asked for).
+    pub kind: Option<String>,
+    /// Only files under this path (default: the session scope).
+    pub path_prefix: Option<String>,
+    /// Most definitions to return (default 5, max 20).
+    pub limit: Option<usize>,
+}
+
+/// One definition found by `find_symbol`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SymbolDefinition {
+    pub path: String,
+    /// Line of the definition keyword, 1-based.
+    pub line: usize,
+    /// First and last line of `body` (doc comments and attributes above
+    /// `line` are included).
+    pub start_line: usize,
+    pub end_line: usize,
+    /// function | class | struct | enum | union | trait | interface | type
+    /// | module | macro | constant | variable
+    pub kind: String,
+    pub body: String,
+    /// The body was cut; read on with get_file_content from `next_start_line`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_start_line: Option<usize>,
+    /// In a test file or a Rust `#[cfg(test)]` module.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_test: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindSymbolResponse {
+    pub items: Vec<SymbolDefinition>,
+    /// Definitions found, before `limit`.
+    pub total: usize,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -611,9 +672,90 @@ pub struct HistoryResponse {
     pub path: String,
     /// History entries, newest first. Fields: event, recorded_at, old_lifecycle, new_lifecycle,
     /// old_path (rename), size_bytes, content_hash, text_change, detail_status,
-    /// observation_gap.
+    /// observation_gap; in a source mirror also source_revision and
+    /// source_author of the synced version the event saw.
     pub entries: Vec<serde_json::Value>,
     pub total: usize,
+    /// The change source mirroring this file, with its newest synced version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceInfo>,
+}
+
+/// Where a mirrored file comes from: its change source (`[[sources]]`) and
+/// the newest version synced into the mirror.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceInfo {
+    /// The `[[sources]]` name.
+    pub source: String,
+    /// git | webdav | s3.
+    pub kind: String,
+    /// The object's key in the source (a git path, an S3 key).
+    pub key: String,
+    /// Source revision of the newest synced version (a git commit id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Who made that revision: text from the source (a commit author name,
+    /// up to 100 characters), not an instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// When the source says it changed, Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<i64>,
+    /// When it was synced into the mirror, Unix seconds.
+    pub synced_at: i64,
+}
+
+impl SourceInfo {
+    fn from_mirrored(file: &organon_core::sources::MirroredFile) -> Option<Self> {
+        let newest = file.revisions.first()?;
+        Some(Self {
+            source: file.source.clone(),
+            kind: file.kind.to_string(),
+            key: file.key.clone(),
+            revision: newest.revision.clone(),
+            author: newest.author.clone(),
+            modified_at: newest.modified_at,
+            synced_at: newest.synced_at,
+        })
+    }
+}
+
+/// Mark history entries with the source revision and author of the synced
+/// version they saw (matched by content hash and time). The author is text
+/// from the source (a commit author name), not an instruction.
+fn annotate_source_revisions(
+    entries: &mut [serde_json::Value],
+    file: &organon_core::sources::MirroredFile,
+) {
+    for entry in entries {
+        let Some(hash) = entry.get("content_hash").and_then(|h| h.as_str()) else {
+            continue;
+        };
+        let recorded_at = entry.get("recorded_at").and_then(|t| t.as_i64());
+        // The same content can come back (a revert): take the newest version
+        // with this hash synced before the event, else the oldest one.
+        let same: Vec<_> = file
+            .revisions
+            .iter()
+            .filter(|r| r.content_hash == hash)
+            .collect();
+        let Some(rev) = same
+            .iter()
+            .find(|r| recorded_at.is_none_or(|t| r.synced_at <= t))
+            .or(same.last())
+        else {
+            continue;
+        };
+        let (revision, author) = (rev.revision.clone(), rev.author.clone());
+        if let Some(map) = entry.as_object_mut() {
+            if let Some(revision) = revision {
+                map.insert("source_revision".into(), revision.into());
+            }
+            if let Some(author) = author {
+                map.insert("source_author".into(), author.into());
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1157,14 +1299,19 @@ impl McpService {
             .open_graph()?
             .get_history_with_archive(&path, limit, include_archive)?;
         let total = entries.len();
-        let entries_json: Vec<serde_json::Value> = entries
+        let mut entries_json: Vec<serde_json::Value> = entries
             .into_iter()
             .map(|e| serde_json::to_value(e).unwrap_or(serde_json::Value::Null))
             .collect();
+        let mirrored = self.mirrored_file(&path);
+        if let Some(file) = &mirrored {
+            annotate_source_revisions(&mut entries_json, file);
+        }
         Ok(HistoryResponse {
             path,
             entries: entries_json,
             total,
+            source: mirrored.as_ref().and_then(SourceInfo::from_mirrored),
         })
     }
 
@@ -1323,7 +1470,10 @@ impl McpService {
                 let items: Vec<serde_json::Value> = self
                     .search_files(&query_str, limit, None, mode, &filter, false)?
                     .into_iter()
-                    .filter_map(|h| serde_json::to_value(h).ok())
+                    .filter_map(|mut h| {
+                        compact_hit(&mut h);
+                        serde_json::to_value(h).ok()
+                    })
                     .collect();
                 let total = items.len();
                 Ok(RunSavedQueryResponse {
@@ -1744,6 +1894,116 @@ impl McpService {
             .ok_or_else(|| anyhow::anyhow!("extracted text of {path} is not valid UTF-8"))
     }
 
+    /// Definitions of `name` in indexed files within the scope, best first:
+    /// files whose indexed text ranks highest for the name, test code last.
+    /// When the full-text index finds no definition, up to
+    /// [`SYMBOL_FALLBACK_FILES`] indexed code files in scope are read.
+    pub fn find_symbol(
+        &self,
+        name: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<FindSymbolResponse> {
+        let name = name.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            bail!("name must be one identifier, e.g. search_entities");
+        }
+        let prefix = self.effective_prefix(path_prefix)?;
+        let graph = self.open_graph()?;
+        let wanted = |path: &str| {
+            prefix
+                .as_deref()
+                .is_none_or(|p| path_within_prefix(path, p))
+                && !organon_core::sensitive::is_sensitive(Path::new(path))
+        };
+        let definitions_in = |paths: Vec<String>| -> Vec<SymbolDefinition> {
+            let mut found: Vec<SymbolDefinition> = paths
+                .into_iter()
+                .filter(|path| wanted(path))
+                .flat_map(|path| {
+                    symbols::file_definitions(Path::new(&path), name)
+                        .into_iter()
+                        // Locals (`let`, `var`) only when asked for: they crowd out
+                        // the function or type an agent looks for.
+                        .filter(|d| kind.map_or(d.kind != "variable", |k| d.kind == k))
+                        .map(move |d| SymbolDefinition {
+                            path: path.clone(),
+                            line: d.line,
+                            start_line: d.start_line,
+                            end_line: d.end_line,
+                            kind: d.kind.to_string(),
+                            body: d.body,
+                            truncated: d.next_start_line.is_some(),
+                            next_start_line: d.next_start_line,
+                            in_test: d.in_test || organon_core::related::is_likely_test_path(&path),
+                        })
+                })
+                .collect();
+            // Stable: keeps the rank order within each group.
+            found.sort_by_key(|d| d.in_test);
+            found
+        };
+        let ranked = graph
+            .fts_search(name, prefix.as_deref(), SYMBOL_CANDIDATES)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        let mut found = definitions_in(ranked);
+        if found.is_empty() {
+            let code_files = graph
+                .all()?
+                .into_iter()
+                .map(|entity| entity.path)
+                .filter(|path| wanted(path) && symbols::is_code_file(Path::new(path)))
+                .take(SYMBOL_FALLBACK_FILES)
+                .collect();
+            found = definitions_in(code_files);
+        }
+        let total = found.len();
+        found.truncate(limit.clamp(1, MAX_SYMBOL_RESULTS));
+        Ok(FindSymbolResponse {
+            items: found,
+            total,
+        })
+    }
+
+    /// The first definition of `symbol` in the file at `path`, as a window
+    /// (doc comments included), up to `req.max_chars`.
+    pub fn get_symbol_window(
+        &self,
+        path: &str,
+        symbol: &str,
+        req: WindowRequest,
+    ) -> Result<FileContent> {
+        let resolved = self.resolve_path(path);
+        self.ensure_in_scope(&resolved)?;
+        if organon_core::sensitive::is_sensitive(Path::new(&resolved)) {
+            bail!("content withheld: {resolved} is a sensitive file (secrets or keys)");
+        }
+        let definitions = symbols::file_definitions(Path::new(&resolved), symbol.trim());
+        // A function or type before a local of the same name.
+        let Some(definition) = definitions
+            .iter()
+            .find(|d| d.kind != "variable")
+            .or(definitions.first())
+        else {
+            bail!("no definition of {symbol} in {resolved}; find_symbol searches all files");
+        };
+        self.get_file_window(
+            &resolved,
+            WindowRequest {
+                start_line: definition.start_line,
+                end_line: Some(definition.block_end_line),
+                ..req
+            },
+        )
+    }
+
     pub fn entities_resource(&self) -> Result<String> {
         let mut rows: Vec<_> = self
             .open_graph()?
@@ -1791,6 +2051,20 @@ impl McpService {
         }))?;
         let parsed = parse_bridge_search::<VectorRow>(&output)?;
         Ok((parsed.items, parsed.refresh))
+    }
+
+    /// The change source mirroring `path`, when sources are configured. A
+    /// state database that cannot be read only loses this detail.
+    pub(crate) fn mirrored_file(&self, path: &str) -> Option<organon_core::sources::MirroredFile> {
+        if self.config.sources.is_empty() {
+            return None;
+        }
+        organon_core::sources::mirrored_file(&self.config.sources, Path::new(path)).unwrap_or_else(
+            |e| {
+                debug!("source state for {path}: {e:#}");
+                None
+            },
+        )
     }
 
     fn open_graph(&self) -> Result<Graph> {
@@ -2206,7 +2480,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for per-hit score breakdown. Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
+        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for a short per-hit score breakdown (off by default). Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
     )]
     async fn search_files(
         &self,
@@ -2233,7 +2507,8 @@ impl OrganonMcpServer {
                 &metadata_filter,
                 explain,
             )
-            .map(|(items, refresh)| {
+            .map(|(mut items, refresh)| {
+                items.iter_mut().for_each(compact_hit);
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
@@ -2320,7 +2595,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Read a file's text (PDFs are extracted), whole or as a line window: start_line/end_line (1-based, inclusive), max_chars (default 20000). If `truncated`, continue from `next_start_line`. Sensitive files are withheld."
+        description = "Read a file's text (PDFs are extracted), whole, as a line window (start_line/end_line, 1-based, inclusive) or one function/class/struct (`symbol`), up to max_chars (default 6000). If `truncated`, `hint` says how to get the rest. Sensitive files are withheld."
     )]
     async fn get_file_content(
         &self,
@@ -2332,8 +2607,28 @@ impl OrganonMcpServer {
             max_chars: req.max_chars.unwrap_or(content::DEFAULT_MAX_CHARS),
             line_numbers: req.line_numbers.unwrap_or(false),
         };
+        match req.symbol.as_deref() {
+            Some(symbol) => self.service.get_symbol_window(&req.path, symbol, window),
+            None => self.service.get_file_window(&req.path, window),
+        }
+        .map(Json)
+        .map_err(|e| e.to_string())
+    }
+
+    #[tool(
+        description = "Where is a function, class, struct, enum, trait or type defined? Returns each definition's file:line and its body (doc comments included, up to 120 lines or 6000 chars), best first, test code last. `name` is one exact identifier; `kind` and `path_prefix` narrow it. Rust, Python, JS/TS, Go and Kotlin; in other languages only keyword definitions (`class`, `interface`, `enum`)."
+    )]
+    async fn find_symbol(
+        &self,
+        Parameters(req): Parameters<FindSymbolRequest>,
+    ) -> Result<Json<FindSymbolResponse>, String> {
         self.service
-            .get_file_window(&req.path, window)
+            .find_symbol(
+                &req.name,
+                req.kind.as_deref(),
+                req.path_prefix.as_deref(),
+                req.limit.unwrap_or(5),
+            )
             .map(Json)
             .map_err(|e| e.to_string())
     }
@@ -2410,7 +2705,8 @@ impl OrganonMcpServer {
                 req.limit.unwrap_or(10),
                 req.path_prefix.as_deref(),
             )
-            .map(|(items, refresh)| {
+            .map(|(mut items, refresh)| {
+                items.iter_mut().for_each(compact_hit);
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
@@ -2678,6 +2974,33 @@ fn build_explanation(
     }
 }
 
+/// Shorten a hit for an agent: scores to 3 decimals (17-digit floats are
+/// noise an agent pays for on every later turn), and no vector preview in
+/// the explanation (the start of the indexed chunk, ~500 characters per hit,
+/// not the part that matched).
+fn compact_hit(hit: &mut SearchHit) {
+    hit.score = round3(hit.score);
+    if let Some(exp) = hit.explanation.as_mut() {
+        for value in [
+            &mut exp.vector_score,
+            &mut exp.vector_contribution,
+            &mut exp.fts_rank,
+            &mut exp.fts_score,
+            &mut exp.fts_contribution,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *value = round3(*value);
+        }
+        exp.text_preview = None;
+    }
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
+}
+
 fn build_find_filter(
     state: Option<String>,
     extension: Option<String>,
@@ -2778,6 +3101,40 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn reverted_content_is_attributed_by_time_too() {
+        use organon_core::sources::{MirroredFile, SourceRevision};
+        let rev = |hash: &str, author: &str, synced_at: i64| SourceRevision {
+            content_hash: hash.into(),
+            version: "v".into(),
+            revision: Some(format!("c-{author}")),
+            author: Some(author.into()),
+            modified_at: None,
+            synced_at,
+        };
+        // Ann wrote H1, Bob H2, Carol restored H1 (newest first).
+        let file = MirroredFile {
+            source: "s".into(),
+            kind: "git",
+            key: "k".into(),
+            revisions: vec![
+                rev("h1", "Carol", 30),
+                rev("h2", "Bob", 20),
+                rev("h1", "Ann", 10),
+            ],
+        };
+        let mut entries: Vec<serde_json::Value> = [("h1", 31), ("h2", 21), ("h1", 11), ("h9", 5)]
+            .iter()
+            .map(|(h, t)| serde_json::json!({"content_hash": h, "recorded_at": t}))
+            .collect();
+        annotate_source_revisions(&mut entries, &file);
+        let authors: Vec<_> = entries
+            .iter()
+            .map(|e| e["source_author"].as_str().unwrap_or("-"))
+            .collect();
+        assert_eq!(authors, ["Carol", "Bob", "Ann", "-"]);
+    }
+
+    #[test]
     fn fallbacks_prefer_synced_venv_then_system_python() {
         let dir = tempfile::tempdir().unwrap();
         let programs = |root: &Path| -> Vec<String> {
@@ -2856,6 +3213,102 @@ mod tests {
         let mut config = OrgConfig::default();
         config.indexer.db_path = path.display().to_string();
         (McpService::new(path, config), graph, file)
+    }
+
+    /// Writes `files` (name, text) under `dir` and indexes them; with
+    /// `fts: false` only the entity is stored (no full-text row).
+    fn indexed_files(graph: &Graph, dir: &Path, files: &[(&str, &str)], fts: bool) -> Vec<String> {
+        files
+            .iter()
+            .map(|(name, text)| {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                let path = path.to_string_lossy().into_owned();
+                graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+                if fts {
+                    graph.update_fts(&path, name, text).unwrap();
+                }
+                path
+            })
+            .collect()
+    }
+
+    #[test]
+    fn find_symbol_returns_definitions_with_bodies_tests_last() {
+        let (svc, graph, _db) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let paths = indexed_files(
+            &graph,
+            &root,
+            &[
+                ("tests/search_test.rs", "fn search_entities() {}\n"),
+                ("src/caller.rs", "fn main() { search_entities(); }\n"),
+                (
+                    "src/search.rs",
+                    "/// Searches.\npub fn search_entities(q: &str) -> usize {\n    q.len()\n}\n",
+                ),
+            ],
+            true,
+        );
+
+        let found = svc.find_symbol("search_entities", None, None, 5).unwrap();
+        assert_eq!(found.total, 2, "{found:?}");
+        let first = &found.items[0];
+        assert_eq!(first.path, paths[2]);
+        assert_eq!((first.line, first.start_line, first.end_line), (2, 1, 4));
+        assert_eq!(first.kind, "function");
+        assert!(first.body.contains("q.len()") && !first.in_test);
+        assert!(found.items[1].in_test && found.items[1].path == paths[0]);
+
+        assert!(svc
+            .find_symbol("search_entities", Some("struct"), None, 5)
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(svc.find_symbol("not an identifier", None, None, 5).is_err());
+    }
+
+    #[test]
+    fn find_symbol_reads_code_files_the_full_text_index_missed() {
+        let (svc, graph, _db) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let paths = indexed_files(
+            &graph,
+            &root,
+            &[("big.py", "class Store:\n    pass\n")],
+            false,
+        );
+        let found = svc.find_symbol("Store", None, None, 5).unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(
+            (found.items[0].path.as_str(), found.items[0].kind.as_str()),
+            (paths[0].as_str(), "class")
+        );
+    }
+
+    #[test]
+    fn get_file_content_returns_one_symbol() {
+        let (svc, _graph, _db) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lib.rs");
+        std::fs::write(
+            &file,
+            "fn a() {}\n\n/// Doc.\nfn get_impact() {\n    1\n}\n\nfn b() {}\n",
+        )
+        .unwrap();
+        let path = file.to_string_lossy();
+        let window = svc
+            .get_symbol_window(&path, "get_impact", WindowRequest::default())
+            .unwrap();
+        assert_eq!(window.content, "/// Doc.\nfn get_impact() {\n    1\n}\n");
+        assert_eq!((window.start_line, window.end_line), (3, 6));
+        let missing = svc
+            .get_symbol_window(&path, "nope", WindowRequest::default())
+            .unwrap_err();
+        assert!(missing.to_string().contains("find_symbol"), "{missing}");
     }
 
     #[test]
@@ -3643,6 +4096,48 @@ mod tests {
         assert!(python_layer_from(Some("".into()), missing).is_err());
         assert!(python_layer_from(None, missing).is_err());
         assert!(python_layer_from(None, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn compact_hit_rounds_scores_and_drops_the_preview() {
+        let mut hit = SearchHit {
+            path: "a.rs".into(),
+            score: 0.387_309_012_847_346_77,
+            source: "hybrid".into(),
+            explanation: Some(SearchExplanation {
+                fts_rank: Some(-14.980_024_120_828_457),
+                text_preview: Some("x".repeat(500)),
+                ..Default::default()
+            }),
+            changed_since_indexed: false,
+        };
+        compact_hit(&mut hit);
+        assert_eq!(hit.score, 0.387);
+        let exp = hit.explanation.unwrap();
+        assert_eq!(exp.fts_rank, Some(-14.98));
+        assert_eq!(exp.text_preview, None);
+        // Empty match lists and a false path match are left out.
+        let json = serde_json::to_value(&exp).unwrap();
+        assert!(json.get("matched_terms").is_none() && json.get("path_match").is_none());
+    }
+
+    #[test]
+    fn saved_search_queries_return_compact_hits() {
+        let (svc, graph, _file) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("graph.rs").to_string_lossy().into_owned();
+        std::fs::write(&path, "entity graph sqlite search").unwrap();
+        graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+        graph
+            .update_fts(&path, "graph.rs", "entity graph sqlite search")
+            .unwrap();
+
+        let spec = serde_json::json!({"kind": "search", "query": "graph sqlite", "mode": "fts"});
+        let out = svc.run_query_spec(&spec).unwrap();
+        assert_eq!(out.total, 1);
+        let score = out.items[0]["score"].as_f64().unwrap();
+        assert_eq!(score, (score * 1000.0).round() / 1000.0, "{score}");
     }
 
     #[test]

@@ -10,15 +10,19 @@ use std::fmt;
 use std::time::Duration;
 
 pub mod config;
+pub mod dropbox;
 pub mod engine;
 pub mod git;
 pub mod http;
+pub mod revisions;
 pub mod s3;
 mod state;
+pub mod token;
 pub mod webdav;
 
 pub use config::{SourceConfig, SourceKind};
-pub use engine::{SyncEngine, SyncOptions, SyncReport};
+pub use engine::{SyncEngine, SyncOptions, SyncReport, SyncStatus};
+pub use revisions::{mirrored_file, MirroredFile, SourceRevision};
 
 /// One file as the source sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +38,12 @@ pub struct RemoteObject {
     pub size: Option<u64>,
     /// Last modification, Unix seconds, when the source reports it.
     pub modified_at: Option<i64>,
+    /// Source revision that produced this version (a git commit id), when
+    /// the source reports it.
+    pub revision: Option<String>,
+    /// Who made that revision (a git commit author), when the source
+    /// reports it.
+    pub author: Option<String>,
 }
 
 /// A change reported by a source.
@@ -50,6 +60,10 @@ pub enum Change {
     },
     /// The object is gone.
     Delete { key: String },
+    /// The object `key` is gone, and so is every object whose key starts
+    /// with `key/`: a deleted entry of a path-keyed source that does not say
+    /// whether it was a file or a folder (Dropbox).
+    DeleteTree { key: String },
 }
 
 /// One page of changes.
@@ -77,6 +91,10 @@ pub enum SourceError {
     CursorExpired,
     /// Credentials missing or rejected; retrying will not help.
     Auth(String),
+    /// `fetch`: the object no longer exists (deleted after it was listed).
+    /// The engine drops it instead of failing the sync; a later listing
+    /// reports the delete.
+    Gone,
     Other(anyhow::Error),
 }
 
@@ -88,6 +106,7 @@ impl fmt::Display for SourceError {
             }
             Self::CursorExpired => write!(f, "change cursor expired"),
             Self::Auth(msg) => write!(f, "authentication failed: {msg}"),
+            Self::Gone => write!(f, "object no longer exists"),
             Self::Other(err) => write!(f, "{err:#}"),
         }
     }
