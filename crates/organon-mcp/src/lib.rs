@@ -348,13 +348,79 @@ pub struct ContextPack {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ContextItem {
     pub path: String,
+    /// Ranking score, rounded to three decimals.
     pub score: f64,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub snippet: Option<String>,
-    pub relations: Vec<GraphEdge>,
-    pub recent_history: Vec<serde_json::Value>,
+    /// Up to 8 relations of this item; each names only the other file.
+    pub relations: Vec<ContextRelation>,
+    /// Up to 3 latest events, newest first; `get_history` has full records.
+    pub recent_history: Vec<ContextEvent>,
+}
+
+/// A relation of a context item: `to` for edges going out of the item,
+/// `from` for edges pointing at it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ContextRelation {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+impl ContextRelation {
+    fn of(item: &str, from: String, to: String, kind: String) -> Self {
+        if from == item {
+            Self {
+                kind,
+                to: Some(to),
+                from: None,
+            }
+        } else {
+            Self {
+                kind,
+                to: None,
+                from: Some(from),
+            }
+        }
+    }
+}
+
+/// One history event of a context item, without content hashes or diff bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ContextEvent {
+    /// "created" | "modified" | "lifecycle" | "renamed" | "deleted".
+    pub event: String,
+    /// Unix seconds.
+    pub recorded_at: i64,
+    /// Previous path, on "renamed" events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// Lifecycle after the event, when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
+    /// First changed line, when the text diff was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_line: Option<usize>,
+}
+
+impl From<organon_core::graph::HistoryEntry> for ContextEvent {
+    fn from(entry: organon_core::graph::HistoryEntry) -> Self {
+        Self {
+            event: entry.event,
+            recorded_at: entry.recorded_at,
+            old_path: entry.old_path,
+            lifecycle: entry
+                .new_lifecycle
+                .filter(|new| entry.old_lifecycle.as_ref() != Some(new)),
+            changed_line: entry.text_change.map(|change| change.start_line),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1462,12 +1528,12 @@ impl McpService {
                 .into_iter()
                 .filter(|(from, to, _)| self.path_in_scope(from) && self.path_in_scope(to))
                 .take(8)
-                .map(|(from, to, kind)| GraphEdge { from, to, kind })
+                .map(|(from, to, kind)| ContextRelation::of(&hit.path, from, to, kind))
                 .collect();
             let recent_history = graph
                 .get_history(&hit.path, 3)?
                 .into_iter()
-                .filter_map(|entry| serde_json::to_value(entry).ok())
+                .map(ContextEvent::from)
                 .collect();
             let (lifecycle, summary) = entity
                 .map(|e| (Some(e.lifecycle.as_str().to_string()), e.summary))
@@ -1476,7 +1542,7 @@ impl McpService {
             remaining = remaining.saturating_sub(hit.path.len() + snippet_len + 256);
             items.push(ContextItem {
                 path: hit.path,
-                score: hit.score,
+                score: (hit.score * 1000.0).round() / 1000.0,
                 source: hit.source,
                 lifecycle,
                 summary,
@@ -3264,6 +3330,55 @@ mod tests {
             })
             .unwrap();
         assert_eq!(context.budget_chars, MAX_MCP_CONTEXT_BUDGET);
+    }
+
+    #[test]
+    fn build_context_items_are_compact() {
+        let (svc, graph, _file) = temp_service();
+        graph.upsert(&test_entity("/tmp/main.rs")).unwrap();
+        graph
+            .upsert_relation("/tmp/main.rs", "/tmp/lib.rs", "imports")
+            .unwrap();
+        graph
+            .upsert_relation("/tmp/cli.rs", "/tmp/main.rs", "imports")
+            .unwrap();
+
+        let context = svc
+            .build_context(BuildContextParams {
+                query: None,
+                seed_path: Some("/tmp/main.rs"),
+                path_prefix: None,
+                budget_chars: 4000,
+                limit: 5,
+                mode: SearchMode::Fts,
+                metadata_filter: &FindFilter::default(),
+            })
+            .unwrap();
+        let item = &context.items[0];
+        let value = serde_json::to_value(item).unwrap();
+        let relations = value["relations"].as_array().unwrap();
+        assert!(relations.contains(&serde_json::json!({"kind": "imports", "to": "/tmp/lib.rs"})));
+        assert!(relations.contains(&serde_json::json!({"kind": "imports", "from": "/tmp/cli.rs"})));
+        for event in value["recent_history"].as_array().unwrap() {
+            let keys: Vec<&str> = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                keys.iter().all(|k| [
+                    "event",
+                    "recorded_at",
+                    "old_path",
+                    "lifecycle",
+                    "changed_line"
+                ]
+                .contains(k)),
+                "unexpected history keys {keys:?}"
+            );
+        }
+        assert_eq!(value.get("summary").is_some(), item.summary.is_some());
     }
 
     #[tokio::test]
