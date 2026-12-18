@@ -1,0 +1,129 @@
+# Change sources
+
+Files that agents and people change do not all live on the local disk: git
+remotes, S3 buckets, Google Drive, Dropbox, OneDrive, Nextcloud. A change
+source brings such a place into Organon incrementally, so the same graph,
+search and history work on it.
+
+## Design
+
+```text
+ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mirror dir ──▶ watcher + indexer
+     ▲            fetch(object)        │
+     └──────────────────────────────────┘ state.db: cursor, key → path/version/hash
+```
+
+- **`ChangeSource` trait** (`crates/organon-core/src/sources/mod.rs`):
+  `changes(cursor) -> ChangePage` and `fetch(object) -> bytes`. A page holds
+  `Upsert`, `Rename` and `Delete` changes, the next cursor, `has_more`, and
+  `snapshot` (the pages list everything rather than a delta).
+- **Mirror directory.** The engine writes files under one directory per source
+  (default `~/.organon/sources/<name>/files`). The watcher and indexer need no
+  changes: add the mirror to `[watch].roots` or run `organon watch` on it.
+  Remote content reaches the index through the same ignore and sensitive-file
+  rules as local files.
+- **State** (`state.db` per source): the cursor, and for each remote key the
+  mirrored path, version and SHA-256 of the bytes written.
+- **Identity.** The remote key (Drive file id, Graph item id, `oc:fileid`, S3
+  key, git path) is the identity. When a key shows up at a new path, the
+  engine moves the mirrored file instead of deleting and re-creating it; the
+  watcher sees a rename and the entity keeps its UUID and history.
+  Path-keyed sources (git, Dropbox) report moves as `Rename { from_key, … }`.
+  A move with an unchanged version is not downloaded again.
+- **Cursor.** Saved only after the last page of a sync. An interrupted sync
+  repeats pages; applying a change twice is harmless. An expired cursor
+  (`SourceError::CursorExpired`: Graph 410, Dropbox `reset`) triggers one full
+  listing; after a snapshot, mirrored objects that were not listed are deleted.
+- **Conflicts.** The source wins; local edits are never lost. A mirrored file
+  whose hash differs from what the engine wrote is copied to
+  `<name>.conflict-<unix time>` before the remote version replaces it, and is
+  left in place (not deleted) when the remote object is deleted. Every case is
+  listed in `SyncReport.conflicts`. The remote version is downloaded before
+  any copy is made, so a failed download leaves no copy behind, and a local
+  file that already holds the new content is no conflict. Unsafe paths
+  (absolute, `..`) are skipped and listed in `SyncReport.skipped`.
+- **Path clashes.** A change whose path another object still holds is retried
+  at the end of the sync, after the deletes and moves that may free it.
+  Still taken then (two objects claiming one path, or two objects swapping
+  paths), it is skipped and listed in `SyncReport.skipped`; the next sync
+  tries again.
+- **Known limits.** On a case-insensitive filesystem (macOS, Windows) two
+  remote paths that differ only in case land on one file; the later write
+  wins and both keys point at it. Mirrored files are written without exec
+  bits or symlinks: the mirror is for reading and indexing, not running.
+- **Rate limits.** `SourceError::RateLimited { retry_after }` is retried up to
+  5 times per call, waiting `Retry-After` or exponential backoff, capped at
+  60 s. Giving up leaves the old cursor, so the next run resumes.
+- **Auth.** Credentials come from the environment, named in config (for
+  example `token_env = "ORGANON_NEXTCLOUD_TOKEN"`); config files never hold
+  secrets. `SourceError::Auth` stops the sync without retrying.
+- **Writes are atomic**: a temporary file in the same directory, then rename,
+  so the watcher never indexes half a file.
+
+## Providers
+
+| Source | Change feed | Cursor | Version | Identity | Status |
+|---|---|---|---|---|---|
+| Git repository / remote | `git diff --name-status -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | planned next |
+| WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | planned next |
+| S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | plan |
+| Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
+| Dropbox | `list_folder` + `list_folder/continue`, `longpoll` for push | cursor | `rev` / `content_hash` | path (`id:` for stable id) | plan |
+| OneDrive / SharePoint | Graph `delta` | `@odata.deltaLink` | `cTag` / `eTag` | item id | plan |
+| Network shares (SMB, NFS) | mounted: the normal watcher; inotify may miss remote writes, so rely on `[watch].reconcile_interval_secs` | — | mtime + size | path | works today via mount |
+
+Notes per provider, from their docs:
+
+- **Git.** The cursor is the last synced commit. `git diff -M -z` gives adds,
+  modifications, deletes and renames between two commits; `git show
+  <rev>:<path>` fetches bytes. A force-pushed remote can make the cursor
+  unreachable: treat a failed diff as `CursorExpired`.
+- **WebDAV / Nextcloud.** `PROPFIND` with `Depth: 1` per collection (many
+  servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
+  `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
+  across renames). Collection ETags change when anything below changes, so an
+  unchanged collection ETag lets the walk skip that subtree. RFC 6578
+  `sync-collection` gives real deltas where the server supports it; it
+  reports removed members as 404 and truncation as 507.
+  ([RFC 6578](https://www.rfc-editor.org/rfc/rfc6578.html),
+  [Nextcloud WebDAV](https://docs.nextcloud.com/server/stable/developer_manual/client_apis/WebDAV/basic.html))
+- **S3.** `ListObjectsV2` returns up to 1 000 keys per page with an opaque
+  `NextContinuationToken`; there is no delta API, so each sync is a snapshot
+  compared by `ETag`. The ETag changes with content, but is not an MD5 for
+  multipart or SSE-KMS uploads: compare it as an opaque version only. Push
+  notifications go to SQS/SNS/EventBridge, at least once.
+  ([ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html),
+  [ETag](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html),
+  [events](https://docs.aws.amazon.com/AmazonS3/latest/userguide/EventNotifications.html))
+- **Google Drive.** Start from `changes.getStartPageToken`, page
+  `changes.list` with `nextPageToken`, store `newStartPageToken` from the last
+  page. 403 `userRateLimitExceeded` / `rateLimitExceeded` and 429 mean back off.
+  Google Docs have no bytes to download; export them as text.
+  ([changes](https://developers.google.com/workspace/drive/api/guides/manage-changes),
+  [errors](https://developers.google.com/workspace/drive/api/guides/handle-errors))
+- **Dropbox.** `list_folder` then `list_folder/continue` until `has_more` is
+  false; an expired cursor returns 409 `reset`. `get_latest_cursor` starts
+  without a full listing; `list_folder/longpoll` waits for changes.
+  ([detecting changes](https://docs.dropboxapi.com/dropbox-api/docs/detecting-changes))
+- **OneDrive / SharePoint.** Follow `@odata.nextLink` to the final
+  `@odata.deltaLink`; deleted items carry a `deleted` facet; a stale token
+  returns 410. Items may repeat (the last one wins) and paths may be missing,
+  so track items by id. 429 comes with `Retry-After`.
+  ([delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta),
+  [throttling](https://learn.microsoft.com/en-us/graph/throttling))
+
+## Roadmap
+
+1. Engine, trait and state (this change).
+2. Git adapter: mirror a branch or remote without checking it out.
+3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server.
+4. `[[sources]]` config and `organon source sync <name>`; `organon watch`
+   syncs configured sources on an interval.
+5. Change history from sources: record the remote author and commit/revision
+   with each event, so `prepare_edit` can say who changed a synced file.
+6. S3, Drive, Dropbox and OneDrive adapters behind the same trait, each with
+   a fake HTTP server in tests and no real keys.
+
+Open question for the owner: should agent writes to a mirror ever be pushed
+back to the source? This design is read-only (the source wins) because a
+two-way sync needs per-provider conflict rules and write credentials.
