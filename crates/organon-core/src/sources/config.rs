@@ -14,6 +14,15 @@
 //! url = "https://cloud.example.com/remote.php/dav/files/me/notes/"
 //! user = "me"
 //! password_env = "ORGANON_NOTES_PASSWORD"   # the secret stays in the environment
+//!
+//! [[sources]]
+//! name = "reports"
+//! kind = "s3"
+//! url = "https://my-bucket.s3.eu-central-1.amazonaws.com"   # or https://minio:9000/my-bucket
+//! prefix = "reports/"
+//! region = "eu-central-1"
+//! access_key_env = "ORGANON_S3_KEY_ID"
+//! secret_key_env = "ORGANON_S3_SECRET"
 //! ```
 
 use std::path::PathBuf;
@@ -23,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use super::git::GitSource;
 use super::http::CurlTransport;
+use super::s3::S3Source;
 use super::webdav::WebDavSource;
 use super::ChangeSource;
 
@@ -58,6 +68,23 @@ pub enum SourceKind {
         #[serde(default)]
         password_env: Option<String>,
     },
+    S3 {
+        /// Bucket URL, virtual-hosted or path-style.
+        url: String,
+        /// Mirror only keys under this prefix.
+        #[serde(default)]
+        prefix: Option<String>,
+        /// Signing region (`auto` for Cloudflare R2).
+        #[serde(default = "default_region")]
+        region: String,
+        /// Environment variables holding the access key id and secret key.
+        access_key_env: String,
+        secret_key_env: String,
+    },
+}
+
+fn default_region() -> String {
+    "us-east-1".to_string()
 }
 
 fn default_rev() -> String {
@@ -69,6 +96,7 @@ impl SourceConfig {
         match self.kind {
             SourceKind::Git { .. } => "git",
             SourceKind::Webdav { .. } => "webdav",
+            SourceKind::S3 { .. } => "s3",
         }
     }
 
@@ -144,6 +172,30 @@ impl SourceConfig {
                     CurlTransport::new(credentials),
                 )?)
             }
+            SourceKind::S3 {
+                url,
+                prefix,
+                region,
+                access_key_env,
+                secret_key_env,
+            } => {
+                let secret = |var: &str| {
+                    env(var).filter(|v| !v.is_empty()).with_context(|| {
+                        format!(
+                            "source {}: environment variable {var} is not set",
+                            self.name
+                        )
+                    })
+                };
+                let transport =
+                    CurlTransport::aws_s3(secret(access_key_env)?, secret(secret_key_env)?, region);
+                Box::new(S3Source::new(
+                    &self.name,
+                    url,
+                    prefix.as_deref(),
+                    transport,
+                )?)
+            }
         })
     }
 }
@@ -186,6 +238,29 @@ mirror = "/data/notes"
         );
         assert_eq!(doc.sources[1].kind_name(), "webdav");
         assert_eq!(doc.sources[1].mirror_dir(), PathBuf::from("/data/notes"));
+    }
+
+    #[test]
+    fn s3_keys_come_from_the_environment() {
+        let toml = r#"
+[[sources]]
+name = "reports"
+kind = "s3"
+url = "https://minio.local:9000/reports"
+access_key_env = "KEY_ID"
+secret_key_env = "SECRET"
+"#;
+        let doc: Doc = toml::from_str(toml).unwrap();
+        let s3 = &doc.sources[0];
+        assert_eq!(s3.kind_name(), "s3");
+        assert!(
+            matches!(&s3.kind, SourceKind::S3 { region, prefix: None, .. } if region == "us-east-1")
+        );
+        let only_id = |k: &str| (k == "KEY_ID").then(|| "AKID".to_string());
+        let err = s3.open(&only_id).err().unwrap().to_string();
+        assert!(err.contains("SECRET is not set"), "{err}");
+        let both = |k: &str| matches!(k, "KEY_ID" | "SECRET").then(|| "x".to_string());
+        assert_eq!(s3.open(&both).unwrap().name(), "reports");
     }
 
     #[test]

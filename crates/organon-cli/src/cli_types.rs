@@ -301,7 +301,7 @@ pub(crate) enum Cmd {
         action: WorkspaceCmd,
     },
 
-    /// Mirror change sources (git refs, WebDAV) configured as [[sources]]
+    /// Mirror change sources (git refs, WebDAV, S3) configured as [[sources]]
     #[command(
         after_long_help = "Examples:\n  organon source list\n  organon source sync\n  organon source sync notes --json\n\nIndex a mirror like any directory: add it to [watch].roots or run `organon watch <mirror>`."
     )]
