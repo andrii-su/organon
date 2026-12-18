@@ -292,6 +292,7 @@ max_delete_percent = 20
             },
             mirror: None,
             sync_interval_secs: None,
+            max_delete_percent: None,
         };
         let err = source("HTTP://cloud.example.com/dav/", Some("T"))
             .validate()
