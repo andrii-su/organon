@@ -146,7 +146,8 @@ Indexing and watching:
 
 ## Benchmark: organon vs grep
 
-`tools/agent_bench.py` answers U1–U8 on two repositories, once with
+`tools/agent_bench.py` answers U1–U8 (and the owner's live-agent tasks
+T1–T4, C, D below) on two repositories, once with
 organon's MCP tools and once with the shell commands an agent without
 organon would run (`grep`, `ls`, `sed`, `git log`), and reports what each
 side costs and finds:
@@ -163,21 +164,27 @@ With `CARGO_TARGET_DIR` outside the repository, also set
   `bench/tasks/itsdangerous.json` (pallets/itsdangerous at a pinned commit,
   a small library with real imports and git history). Each task lists the
   organon calls, the baseline commands, the strings a correct answer
-  contains (`expect`, used for recall), and thresholds (`max_tokens`,
-  `max_ms`) for the organon side.
+  contains (`expect`, used for recall; `re:` marks a regular expression),
+  and thresholds for the organon side: `max_chars`, the characters
+  returned to the agent (each one is re-sent on every later turn), and
+  `max_ms`.
 - Search tasks use `mode: fts`, so results do not depend on the embedding
   model, and `match: item_paths`, so only returned paths count as hits (the
   repository's own docs and task files quote the expected paths).
+  `match: items` counts every string in the returned items (paths,
+  matching lines, symbol bodies), unescaped.
 - A known bug is marked `xfail` with the PR that fixes it: it is reported but
   does not fail the run, and the run fails once it passes, so the marker is
   removed with the fix.
 - CI: `.github/workflows/agent-bench.yml` runs both suites on PRs that touch
   `ai/`, `crates/` or the benchmark, and weekly; the tables go to the job
   summary. The thresholds are regression limits (about 1.5× the measured
-  values for tokens, generous for time on shared runners), not claims that
+  values for characters, generous for time on shared runners), not claims that
   organon beats `grep` on every task.
 
 First run (debug build, pod, warm session; organon / baseline):
+
+Tokens here are characters / 4.
 
 | Repo | Task | organon tokens, ms, recall | baseline calls, tokens, recall |
 |---|---|---|---|
@@ -193,3 +200,28 @@ dependents, tests and commits in one call); `grep` is cheaper for a single
 keyword lookup. U8 has no `grep` equivalent: `git status` on a clean
 checkout shows nothing. `build_context` returns ~3.7 KB for a 3 000-char
 budget: the budget covers snippets, not the JSON around them.
+
+### Live-agent findings (owner, 2026-12-18) and the tasks that track them
+
+Claude Code (Sonnet 5.5, headless) with organon v1.4.66:
+
+- When grep is available, agents never call organon (0 of 8 runs on
+  mfhub): MCP tools are deferred behind ToolSearch, grep is already loaded.
+- With organon forced, every task was right but costlier: 4 tasks, 1.2–5.7×
+  the cost, 3.5–4× the turns. `get_impact` answered the dependency question
+  in one call; everything else became `search_files` → `get_file_content`
+  loops: search returns paths only, file reads came in 17–32K-char chunks,
+  `explain` added 17K of previews, and every call is a turn that re-sends the
+  whole context.
+
+Tasks added for the fixes (asks A–D), all `xfail` on `main` until their PR
+lands. Before (main at 61673f6, debug build):
+
+| Task | Ask | organon calls / chars / recall | grep calls / chars / recall |
+|---|---|---|---|
+| T1 where risk levels are computed | A, #284 | 1 / 226 / 0.00 (paths only) | 1 / 1 969 / 1.00 |
+| T2 modules importing `sensitive.py` | — | 1 / 1 498 / 1.00 | 1 / 104 / 1.00 |
+| T3 trace `organon search` to Python | B | tool missing | 2 / 4 215 / 1.00 |
+| T4 where `*.pem` patterns live | A | 1 / 567 / 0.75 (no lines) | 1 / 232 / 1.00 |
+| C read one function of `lib.rs` | C | 1 / 20 890 / 0.00 | 1 / 1 911 / 1.00 |
+| D hybrid search, `explain: true` | D | 1 / 8 322 / 1.00 | — |

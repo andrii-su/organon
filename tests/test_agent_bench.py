@@ -6,10 +6,12 @@ from pathlib import Path
 import pytest
 
 from tools.agent_bench import (
+    MATCHERS,
     Measure,
     Result,
     check,
     item_paths,
+    item_text,
     markdown,
     recall,
     run_baseline,
@@ -19,6 +21,7 @@ from tools.agent_bench import (
 TASKS = sorted((Path(__file__).resolve().parents[1] / "bench" / "tasks").glob("*.json"))
 TOOLS = {
     "build_context",
+    "find_symbol",
     "get_entity",
     "get_file_content",
     "get_history",
@@ -31,7 +34,7 @@ TOOLS = {
 
 
 def measure(**overrides: object) -> Measure:
-    values: dict = {"calls": 1, "bytes": 400, "ms": 10.0, "recall": 1.0}
+    values: dict = {"calls": 1, "chars": 400, "ms": 10.0, "recall": 1.0}
     values.update(overrides)
     return Measure(**values)
 
@@ -42,13 +45,13 @@ def test_recall_is_the_share_of_expected_strings_found():
 
 
 def test_check_reports_each_crossed_threshold():
-    task = {"max_tokens": 50, "max_ms": 5}
-    assert check(task, measure()) == ["tokens 100 > 50", "10 ms > 5 ms"]
+    task = {"max_chars": 50, "max_ms": 5}
+    assert check(task, measure()) == ["chars 400 > 50", "10 ms > 5 ms"]
     assert check({}, measure(recall=0.5, errors=["boom"])) == [
         "errors: boom",
         "recall 0.50 < 1.00",
     ]
-    assert check(task, measure(bytes=200, ms=5.0)) == []
+    assert check(task, measure(chars=50, ms=5.0)) == []
 
 
 @pytest.mark.parametrize(
@@ -81,6 +84,22 @@ def test_item_paths_ignores_paths_quoted_in_snippets_and_non_json():
     assert recall(paths, ["a.py", "b.py"]) == 0.5
 
 
+def test_recall_accepts_multiline_regular_expressions():
+    text = "src/a.rs\n180:pub fn risk_level() {"
+    assert recall(text, [r"re:^\d+:pub fn risk_level", "src/a.rs"]) == 1.0
+    assert recall(text, [r"re:^pub fn"]) == 0.0
+
+
+def test_item_text_collects_every_string_of_the_items_unescaped():
+    response = json.dumps(
+        {
+            "items": [{"path": "a.rs", "lines": ['3:  "*.pem",'], "line": 3}],
+            "warnings": ["not an item"],
+        }
+    )
+    assert item_text([response, "plain error"]) == 'a.rs\n3:  "*.pem",'
+
+
 def test_substitute_replaces_the_repo_placeholder_everywhere():
     value = {"path": "{repo}/a.py", "list": ["{repo}"], "n": 3}
     assert substitute(value, "/r") == {"path": "/r/a.py", "list": ["/r"], "n": 3}
@@ -90,7 +109,7 @@ def test_baseline_runs_commands_in_the_repository(tmp_path: Path):
     (tmp_path / "a.py").write_text("import b\n")
     result = run_baseline(tmp_path, ["grep -rl 'import b' ."], ["a.py"])
     assert (result.calls, result.recall) == (1, 1.0)
-    assert result.bytes == len("./a.py\n")
+    assert result.chars == len("./a.py\n")
 
 
 @pytest.mark.parametrize("path", TASKS, ids=lambda p: p.name)
@@ -101,7 +120,7 @@ def test_task_files_are_complete(path: Path):
     assert len(ids) == len(set(ids)), "task ids must be unique"
     for task in suite["tasks"]:
         assert task["question"] and task["expect"], task["id"]
-        assert {"max_tokens", "max_ms"} <= task.keys(), task["id"]
+        assert {"max_chars", "max_ms"} <= task.keys(), task["id"]
         assert task["organon"] and task["baseline"], task["id"]
         assert {call["name"] for call in task["organon"]} <= TOOLS, task["id"]
-        assert task.get("match") in (None, "item_paths"), task["id"]
+        assert task.get("match") in (None, *MATCHERS), task["id"]

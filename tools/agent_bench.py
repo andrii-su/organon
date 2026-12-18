@@ -11,14 +11,14 @@ Usage:
         "organon": [{"name": "get_impact", "arguments": {"path": "..."}}],
         "baseline": ["grep -rl 'from .signer' src tests"],
         "expect": ["src/itsdangerous/timed.py"],
-        "max_tokens": 400, "max_ms": 2000,
+        "max_chars": 1600, "max_ms": 2000,
         "match": "item_paths",
         "xfail": "optional: why this task is known to fail"}]}
 
 For each task the organon calls run in one MCP session (as an agent would:
 warm-up round first, then the median of `--repeat` rounds) and the baseline
 shell commands run in the repository. Both report the text an agent would
-read (tokens ~ bytes / 4), wall time, and recall: the share of `expect`
+read (characters; ~4 per token), wall time, and recall: the share of `expect`
 strings found in the output. With `"match": "item_paths"` (for search and
 context tools) organon's recall counts only the `items[].path` values of its
 responses, so a path quoted in a snippet or a relation is not a hit. The
@@ -26,7 +26,7 @@ repository must already be indexed (with `ORGANON_HOME` pointing at that
 index), or pass `--index`.
 
 Checks (exit 1 unless --no-check): organon recall must be complete, and
-organon tokens and time must stay within the task's `max_tokens` and
+organon characters and time must stay within the task's `max_chars` and
 `max_ms`. These are regression thresholds, not claims that organon beats the
 baseline on every task; the table shows both side by side. A task with
 `xfail` (a known bug, with the PR that fixes it) is reported but does not
@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import subprocess
 import sys
@@ -57,14 +58,12 @@ class Measure:
     """What one side (organon or baseline) cost and found for a task."""
 
     calls: int
-    bytes: int
+    #: Characters of text the agent reads (every one is re-sent on each
+    #: later turn of its conversation).
+    chars: int
     ms: float
     recall: float
     errors: list[str] = field(default_factory=list)
-
-    @property
-    def tokens(self) -> int:
-        return self.bytes // 4
 
 
 @dataclass
@@ -93,11 +92,19 @@ class Result:
         return bool(self.failures) != (self.xfail is not None)
 
 
+def found(item: str, text: str) -> bool:
+    """Whether an expected item occurs in `text`: a plain substring, or a
+    regular expression (multi-line) when it starts with `re:`."""
+    if item.startswith("re:"):
+        return re.search(item[3:], text, re.MULTILINE) is not None
+    return item in text
+
+
 def recall(text: str, expect: list[str]) -> float:
-    """Share of expected strings that occur in `text` (1.0 when none expected)."""
+    """Share of expected items found in `text` (1.0 when none expected)."""
     if not expect:
         return 1.0
-    return sum(1 for item in expect if item in text) / len(expect)
+    return sum(1 for item in expect if found(item, text)) / len(expect)
 
 
 def check(task: dict, organon: Measure) -> list[str]:
@@ -107,8 +114,8 @@ def check(task: dict, organon: Measure) -> list[str]:
         failures.append(f"errors: {'; '.join(organon.errors)[:200]}")
     if organon.recall < 1.0:
         failures.append(f"recall {organon.recall:.2f} < 1.00")
-    if "max_tokens" in task and organon.tokens > task["max_tokens"]:
-        failures.append(f"tokens {organon.tokens} > {task['max_tokens']}")
+    if "max_chars" in task and organon.chars > task["max_chars"]:
+        failures.append(f"chars {organon.chars} > {task['max_chars']}")
     if "max_ms" in task and organon.ms > task["max_ms"]:
         failures.append(f"{organon.ms:.0f} ms > {task['max_ms']} ms")
     return failures
@@ -137,6 +144,32 @@ def item_paths(texts: list[str]) -> str:
     return "\n".join(paths)
 
 
+def item_text(texts: list[str]) -> str:
+    """Every string in the `items` of JSON tool responses (paths, matching
+    lines, bodies), one per line, unescaped."""
+    out: list[str] = []
+
+    def walk(value: object) -> None:
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+
+    for text in texts:
+        try:
+            walk(json.loads(text).get("items", []))
+        except (ValueError, AttributeError):
+            continue
+    return "\n".join(out)
+
+
+MATCHERS = {"item_paths": item_paths, "items": item_text}
+
+
 def run_organon(
     session: Session,
     calls: list[dict],
@@ -159,12 +192,12 @@ def run_organon(
         ]
         errors = [e for e in (text_bytes(r)[1] for r in responses) if e]
     text = "\n".join(texts)
-    if match not in (None, "item_paths"):
+    if match is not None and match not in MATCHERS:
         raise ValueError(f"unknown match mode: {match}")
-    matched = item_paths(texts) if match == "item_paths" else text
+    matched = MATCHERS[match](texts) if match else text
     return Measure(
         calls=len(params),
-        bytes=len(text.encode()),
+        chars=len(text),
         ms=round(statistics.median(rounds), 1),
         recall=recall(matched, expect),
         errors=errors,
@@ -184,7 +217,7 @@ def run_baseline(repo: Path, commands: list[str], expect: list[str]) -> Measure:
     text = "\n".join(outputs)
     return Measure(
         calls=len(commands),
-        bytes=len(text.encode()),
+        chars=len(text),
         ms=round(elapsed, 1),
         recall=recall(text, expect),
     )
@@ -231,15 +264,15 @@ def markdown(repo: str, results: list[Result]) -> str:
     lines = [
         f"### {repo}",
         "",
-        "| Task | organon calls / tokens / ms / recall | baseline calls / tokens / ms / recall | |",
+        "| Task | organon calls / chars / ms / recall | baseline calls / chars / ms / recall | |",
         "|---|---|---|---|",
     ]
     for r in results:
         o, b = r.organon, r.baseline
         status = r.status.replace("|", "\\|")
         lines.append(
-            f"| {r.id} {r.question} | {o.calls} / {o.tokens} / {o.ms:.0f} / {o.recall:.2f} "
-            f"| {b.calls} / {b.tokens} / {b.ms:.0f} / {b.recall:.2f} | {status} |"
+            f"| {r.id} {r.question} | {o.calls} / {o.chars} / {o.ms:.0f} / {o.recall:.2f} "
+            f"| {b.calls} / {b.chars} / {b.ms:.0f} / {b.recall:.2f} | {status} |"
         )
     return "\n".join(lines) + "\n"
 
