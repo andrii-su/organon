@@ -32,6 +32,11 @@ impl GitSource {
 
     fn git(&self, args: &[&str]) -> Result<Vec<u8>, SourceError> {
         let out = Command::new("git")
+            // Never block on a prompt: a sync runs unattended, so missing
+            // credentials must fail fast and surface as an auth error.
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
             .arg("-C")
             .arg(&self.repo)
             .args(args)
@@ -45,6 +50,9 @@ impl GitSource {
         if lower.contains("authentication failed")
             || lower.contains("permission denied")
             || lower.contains("could not read username")
+            || lower.contains("could not read password")
+            || lower.contains("terminal prompts disabled")
+            || lower.contains("host key verification failed")
         {
             return Err(SourceError::Auth(stderr));
         }
@@ -56,12 +64,25 @@ impl GitSource {
 
     fn head(&self) -> Result<String, SourceError> {
         let spec = format!("{}^{{commit}}", self.rev);
-        let out = self.git(&["rev-parse", "--verify", "--quiet", &spec])?;
+        let out = self.git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ])?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
     fn snapshot(&self, head: &str) -> Result<Vec<Change>, SourceError> {
-        let out = self.git(&["ls-tree", "-r", "-z", "--full-tree", head])?;
+        let out = self.git(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            head,
+        ])?;
         let mut changes = Vec::new();
         for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             let entry = String::from_utf8_lossy(entry);
@@ -81,7 +102,16 @@ impl GitSource {
     }
 
     fn delta(&self, from: &str, to: &str) -> Result<Vec<Change>, SourceError> {
-        let out = self.git(&["diff", "--raw", "-z", "-M", "--no-abbrev", from, to])?;
+        let out = self.git(&[
+            "diff",
+            "--raw",
+            "-z",
+            "-M",
+            "--no-abbrev",
+            "--end-of-options",
+            from,
+            to,
+        ])?;
         Ok(parse_raw_diff(&out))
     }
 }
@@ -93,7 +123,9 @@ impl ChangeSource for GitSource {
 
     fn changes(&mut self, cursor: Option<&str>) -> Result<ChangePage, SourceError> {
         if let Some(remote) = &self.fetch_remote {
-            self.git(&["fetch", "--quiet", remote])?;
+            // `--` keeps a remote named like an option (`--upload-pack=…`)
+            // from being parsed as one.
+            self.git(&["fetch", "--quiet", "--", remote])?;
         }
         let head = self.head()?;
         let (changes, snapshot) = match cursor {
@@ -139,6 +171,11 @@ fn object(path: &str, blob: &str) -> RemoteObject {
 
 /// Parse `git diff --raw -z`: `:<old mode> <new mode> <old sha> <new sha>
 /// <status>\0<path>\0` and, for renames and copies, a second path.
+///
+/// Deletes come first, then renames, then writes, so a path freed in this
+/// delta (a directory replaced by a file, `a` renamed away and a new `a`
+/// added) is free before anything is written to it. Sorting here also makes
+/// the result independent of a user's `diff.orderFile`.
 fn parse_raw_diff(out: &[u8]) -> Vec<Change> {
     let fields: Vec<String> = out
         .split(|b| *b == 0)
@@ -194,6 +231,11 @@ fn parse_raw_diff(out: &[u8]) -> Vec<Change> {
             None => {}
         }
     }
+    changes.sort_by_key(|c| match c {
+        Change::Delete { .. } => 0,
+        Change::Rename { .. } => 1,
+        Change::Upsert(_) => 2,
+    });
     changes
 }
 
@@ -248,16 +290,16 @@ mod tests {
         assert_eq!(
             changes,
             vec![
-                Change::Upsert(object("src/a.rs", "bbb")),
-                Change::Upsert(object("new.md", "ccc")),
                 Change::Delete {
                     key: "gone.txt".into()
                 },
+                Change::Delete { key: "link".into() },
                 Change::Rename {
                     from_key: "old/x.rs".into(),
                     object: object("new/x.rs", "eee")
                 },
-                Change::Delete { key: "link".into() },
+                Change::Upsert(object("src/a.rs", "bbb")),
+                Change::Upsert(object("new.md", "ccc")),
             ]
         );
     }
@@ -334,5 +376,43 @@ mod tests {
             source.changes(Some(unknown)),
             Err(SourceError::CursorExpired)
         ));
+    }
+
+    #[test]
+    fn a_directory_replaced_by_a_file_syncs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        write(&repo, "docs/a.md", "a\n");
+        commit_all(&repo, "one");
+        let mirror = tmp.path().join("mirror");
+        let mut engine = SyncEngine::open(&mirror, &tmp.path().join("state.db")).unwrap();
+        let mut source = GitSource::new("r", &repo, "HEAD", None);
+        let opts = SyncOptions::default();
+        engine.sync(&mut source, &opts).unwrap();
+
+        // git lists the new file `docs` before the deleted `docs/a.md`.
+        std::fs::remove_dir_all(repo.join("docs")).unwrap();
+        write(&repo, "docs", "now a file\n");
+        commit_all(&repo, "two");
+        let r = engine.sync(&mut source, &opts).unwrap();
+        assert_eq!((r.created, r.deleted), (1, 1), "{r:?}");
+        assert_eq!(read(&mirror, "docs").as_deref(), Some("now a file\n"));
+    }
+
+    #[test]
+    fn a_remote_named_like_an_option_is_not_run_as_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        write(&repo, "a.txt", "a\n");
+        commit_all(&repo, "one");
+        let marker = tmp.path().join("pwned");
+        let remote = format!("--upload-pack=touch {}", marker.display());
+        let mut source = GitSource::new("r", &repo, "HEAD", Some(&remote));
+        assert!(source.changes(None).is_err());
+        assert!(!marker.exists(), "the remote name ran as a fetch option");
     }
 }
