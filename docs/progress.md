@@ -153,21 +153,29 @@ that depends on an unmerged PR waits for it or joins it in one PR.
 
 1. Done: `main` brought to full state (#283, #284, #285).
 2. Rule: no stacked PRs (see CLAUDE.md).
-3. Releases: a PR making releases follow a `release` label or a daily
-   schedule, owner's choice, with a recommendation.
-4. Dogfooding in Paseo: organon as the MCP server for Paseo agents
-   (`docs/paseo.md`; homelab changes in a separate PR there).
-5. Agent benchmark: tasks for use cases U1–U8 on this repo and one more,
-   organon vs a grep baseline via `tools/mcp_cost.py`, in CI with
-   thresholds.
+3. Releases: #287 (release only for PRs labelled `release`, or a manual
+   run; label created). Recommended over a daily schedule: no empty or
+   surprise releases, one click to release. Owner's choice.
+4. Dogfooding in Paseo: `docs/paseo.md` (#289) and homelab #385 (draft).
+   Organon side: #288 makes search fall back to full-text search when the
+   agent container has no Python layer. Order: merge #288, wait for its
+   image, bump the digest in homelab #385, then merge it.
+5. Agent benchmark: #290 (`tools/agent_bench.py`, `bench/tasks/`, workflow
+   `agent-bench.yml`). It found a bug on `main` (a hyphen in a
+   `build_context` query is an FTS5 error), fixed by #284; tracked as
+   `xfail` until then.
 6. Multi-agent: "who else is changing this file" in `prepare_edit`. Design
-   in docs/ first, then code.
+   in docs/ first, then code. Next.
 7. From the earlier list: source authors/revisions in history; a token-file
    helper, then Drive/Dropbox/OneDrive; WebDAV deltas and skipping
    unchanged subtrees; an rclone check in CI. With the sources stack on
    `main` (#285), these no longer need to wait.
 
 ### Open questions (owner)
+
+- After #284 merges, the agent benchmark (#290) reports XPASS on two
+  organon tasks and fails until their `xfail` lines are removed; whichever
+  of the two merges second, I will update it (or do it in a follow-up PR).
 
 - Run the rclone S3/WebDAV checks in CI (item 5)? It downloads the rclone
   binary at run time, which Plumber may flag like `dtolnay/rust-toolchain`.
