@@ -21,6 +21,13 @@ Independent, each from `main`:
 - #254 feat(mcp): line windows for `get_file_content` (was cut at 32k chars
   silently); graph.rs 74 ms / 8.4k tok → 5 ms / 5.3k tok with `next_start_line`.
 
+- #262 fix(relations): Rust `use` paths and `pub mod` in the relation graph,
+  with a one-time backfill of existing indexes. Edges into graph.rs 0 → 21.
+- #263 chore(core): drop unused tokio, chrono, env_logger.
+- #264 perf(mcp): compact `build_context` relations and history (−30% bytes).
+- #266 perf(watch): skip the startup scan when reconcile succeeded.
+  10.5k files, warm start 20.3 s → 0.93 s (debug build).
+
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
 - #255 refactor: related-test discovery into `organon-core`
@@ -34,6 +41,7 @@ Stacks (merge the base first; GitHub retargets the next PR to `main`):
   - #260 feat(sources): WebDAV/Nextcloud adapter over `curl`
     - #261 feat(cli): `[[sources]]` config, `organon source list|sync`
       (also merges #259)
+      - #265 feat(watch): `sync_interval_secs`, the watcher syncs sources
 
 CI (`ci.yml`) runs only on PRs to `main`, so stacked PRs show only the
 repo-policy checks until their base merges. Their Rust tests were run locally
@@ -41,15 +49,14 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ### Next
 
-1. Rust `use crate::…` / `use <crate>::…` imports in the relation graph
-   (impact on graph.rs: 1 dependent found, ~20 real).
-2. `build_context`: drop text bodies from `recent_history`, relative paths.
-3. chore: unused `tokio`, `chrono`, `env_logger` deps in `organon-core`
-   (cargo warns; `tokio` "full" slows builds).
-4. `organon watch` syncs configured sources on an interval.
-5. Source authors/revisions in history, so `prepare_edit` can say who changed
+1. Cold scan: one SQLite transaction per file and the graph mutex per file;
+   batch upserts (measure with a release build, in CI if needed).
+2. Source authors/revisions in history, so `prepare_edit` can say who changed
    a synced file.
-6. S3 / Drive / Dropbox / OneDrive adapters (plan in docs/sources.md).
+3. S3 / Drive / Dropbox / OneDrive adapters (plan in docs/sources.md); S3 can
+   sign with `curl --aws-sigv4`, keeping keys out of argv like WebDAV does.
+4. WebDAV: skip unchanged collections by ETag (needs the previous listing in
+   source state); RFC 6578 deltas where the server supports them.
 
 ### Open questions (owner)
 
