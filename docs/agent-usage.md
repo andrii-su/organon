@@ -36,6 +36,14 @@ The HTTP transport is intentionally loopback-only because it has no built-in
 authentication. It listens on `127.0.0.1` by default and refuses non-loopback
 hosts; use stdio for local clients or add an authenticated gateway separately.
 
+### Python worker
+
+Semantic search, `build_context` and `get_file_content` call the Python layer.
+The server starts one Python worker on the first such call and reuses it, so
+the embedding model loads once per session instead of once per call. The worker
+exits after 10 minutes without requests and starts again on the next one; if it
+cannot start, each call runs Python once as before.
+
 ### Scope to a specific directory
 
 ```bash
