@@ -66,6 +66,10 @@ pub struct Graph {
     conn: Connection,
 }
 
+/// Most text stored per file for full-text search; the Python indexer uses
+/// the same limit (`FTS_MAX_CHARS`).
+pub const FTS_MAX_BYTES: usize = 256 * 1024;
+
 /// Outcome of a `rename_entity` call.
 #[derive(Debug, PartialEq)]
 pub enum RenameOutcome {
@@ -1019,7 +1023,8 @@ impl Graph {
 
     // ── FTS5 ──────────────────────────────────────────────────────────────────
 
-    /// Update FTS index for a file after text extraction.
+    /// Update FTS index for a file after text extraction (the first
+    /// [`FTS_MAX_BYTES`] of `content`).
     /// Sensitive files (see [`crate::sensitive`]) are never stored.
     pub fn update_fts(&self, path: &str, name: &str, content: &str) -> Result<()> {
         self.conn
@@ -1029,7 +1034,7 @@ impl Graph {
         }
         self.conn.execute(
             "INSERT INTO entities_fts(path, name, content) VALUES (?1, ?2, ?3)",
-            params![path, name, truncate_on_char_boundary(content, 4000)],
+            params![path, name, truncate_on_char_boundary(content, FTS_MAX_BYTES)],
         )?;
         Ok(())
     }
@@ -1739,7 +1744,7 @@ mod tests {
     #[test]
     fn update_fts_with_multibyte_content_does_not_panic() {
         let (g, _f) = tmp_graph();
-        let content = "日本語テスト".repeat(1000); // multi-byte, > 4000 bytes
+        let content = "日本語テスト".repeat(20_000); // multi-byte, > FTS_MAX_BYTES
         g.update_fts("a/b.rs", "b.rs", &content).unwrap();
     }
 

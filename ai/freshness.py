@@ -68,7 +68,7 @@ from ai.embeddings.store import (
     index_file,
     search,
 )
-from ai.extractor.extract import extract_text
+from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS, extract_text
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +231,9 @@ class Refresher:
         had_row = vector_hash is not None
         if state == "changed" and not (is_sensitive(path) or is_ignored(path)):
             current = file_hash(path)
-            text = extract_text(path) if current else None
+            text = extract_text(path, max_chars=FTS_MAX_CHARS) if current else None
             if current and text and text.strip():
-                index_file(path, text, current, db_path=self.vectors_db)
+                index_file(path, text[:MAX_CHARS], current, db_path=self.vectors_db)
                 update_fts(self.graph_db, path, Path(path).name, text)
                 self._vector_hashes()[path] = current
                 self.stats.refreshed += 1

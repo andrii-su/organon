@@ -9,9 +9,12 @@ from unittest.mock import patch
 import pytest
 
 from ai.embeddings.store import EMBED_DIM, _get_table, get_all_entries
+from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS
 from ai.indexer import (
+    LEGACY_FTS_CHARS,
     _readable_file,
     get_entities,
+    get_fts_paths,
     health_line,
     prune_fts,
     prune_vectors,
@@ -432,6 +435,64 @@ def test_run_once_backfills_fts_when_vectors_already_exist(tmp_db):
     assert stats["indexed"] == 0
 
 
+def test_run_once_indexes_long_text_for_search_but_embeds_the_head(tmp_db):
+    long_text = "head " + "filler " * 10_000 + "deep_identifier_at_the_end"
+    with (
+        patch("ai.indexer.extract_text", return_value=long_text) as mock_extract,
+        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.get_all_entries", return_value=[]),
+        patch("ai.indexer.extract_relations", return_value=[]),
+        patch("ai.indexer.upsert_relations"),
+    ):
+        run_once(tmp_db)
+
+    assert mock_extract.call_args.kwargs == {"max_chars": FTS_MAX_CHARS}
+    embedded = mock_index.call_args.args[1]
+    assert len(embedded) == MAX_CHARS
+    conn = sqlite3.connect(str(tmp_db))
+    found = conn.execute(
+        "SELECT path FROM entities_fts WHERE entities_fts MATCH 'deep_identifier_at_the_end'"
+    ).fetchall()
+    conn.close()
+    assert found, "text past the first 4000 characters must be searchable"
+
+
+def test_rows_cut_by_older_versions_are_extracted_again(tmp_db):
+    _seed_fts(tmp_db, [])
+    conn = sqlite3.connect(str(tmp_db))
+    conn.executemany(
+        "INSERT INTO entities_fts(path, name, content) VALUES (?, ?, ?)",
+        [("/src/main.py", "main.py", "x" * LEGACY_FTS_CHARS), ("/src/utils.py", "utils.py", "y")],
+    )
+    conn.commit()
+    conn.close()
+    assert get_fts_paths(tmp_db) == {"/src/utils.py"}
+
+    with (
+        patch("ai.indexer.extract_text", return_value="the full text, longer than before"),
+        patch("ai.indexer.index_file") as mock_index,
+        patch(
+            "ai.indexer.get_all_entries",
+            return_value=[
+                {"path": "/src/main.py", "content_hash": "hash_main"},
+                {"path": "/src/utils.py", "content_hash": "hash_utils"},
+            ],
+        ),
+        patch("ai.indexer.extract_relations", return_value=[]),
+        patch("ai.indexer.upsert_relations"),
+    ):
+        run_once(tmp_db)
+
+    assert mock_index.call_count == 0, "no re-embedding"
+    conn = sqlite3.connect(str(tmp_db))
+    content = conn.execute(
+        "SELECT content FROM entities_fts WHERE path = '/src/main.py'"
+    ).fetchone()[0]
+    conn.close()
+    assert content == "the full text, longer than before"
+    assert get_fts_paths(tmp_db) == {"/src/main.py", "/src/utils.py"}
+
+
 def test_run_once_scopes_to_path_prefix(tmp_db):
     conn = sqlite3.connect(str(tmp_db))
     conn.execute(
@@ -669,7 +730,7 @@ def test_run_once_marks_no_text_files_and_skips_them_next_time(tmp_path):
     db = _disk_entity_db(tmp_path, f, hashlib.sha256(b"").hexdigest())
     reads = []
     with (
-        patch("ai.indexer.extract_text", side_effect=lambda p: reads.append(p) or ""),
+        patch("ai.indexer.extract_text", side_effect=lambda p, **_: reads.append(p) or ""),
         patch("ai.indexer.index_file"),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer._index_routes"),
