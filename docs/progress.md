@@ -28,6 +28,8 @@ Independent, each from `main`:
 - #266 perf(watch): skip the startup scan when reconcile succeeded.
   10.5k files, warm start 20.3 s → 0.93 s (debug build).
 - #267 feat(mcp): paginate `get_impact` (limit 50, offset, `has_more`).
+- #271 fix(ignore): files inside `.organonignore`d directories were still
+  indexed by the scanner and watcher (found by the #266 review).
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -38,6 +40,8 @@ Stacks (merge the base first; GitHub retargets the next PR to `main`):
     absolute prefix
 - #258 feat(sources): `ChangeSource` trait + `SyncEngine` (mirror dir, cursor,
   identity by remote key, conflict copies, rate-limit backoff)
+  - #270 fix(sources): sync temp files are never indexed, so a remote update
+    keeps the file's entity id and history
   - #259 feat(sources): git adapter
   - #260 feat(sources): WebDAV/Nextcloud adapter over `curl`
     - #269 perf(sources): unchanged Nextcloud root ends a sync after one
@@ -47,6 +51,10 @@ Stacks (merge the base first; GitHub retargets the next PR to `main`):
       - #265 feat(watch): `sync_interval_secs`, the watcher syncs sources
       - #268 feat(sources): S3-compatible adapter (SigV4 via curl); the
         engine skips single bad objects in full listings (from review)
+
+Independent review: a read-only reviewer agent checked #262, #266 and #268;
+each found real bugs, fixed in a second commit on the same PR (see each PR's
+"Review fixes" section). #252 and #258/#259 are under review.
 
 CI (`ci.yml`) runs only on PRs to `main`, so stacked PRs show only the
 repo-policy checks until their base merges. Their Rust tests were run locally
