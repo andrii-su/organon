@@ -70,6 +70,12 @@ pub struct Graph {
 /// the same limit (`FTS_MAX_CHARS`).
 pub const FTS_MAX_BYTES: usize = 256 * 1024;
 
+/// Characters of each file's indexed text that `query_files` scans for
+/// literal terms and route fragments. The FTS index itself covers
+/// [`FTS_MAX_BYTES`]; these scans run over every matching row in Rust, so
+/// they read only the start of large files.
+const TEXT_MATCH_CHARS: i64 = 16 * 1024;
+
 /// Outcome of a `rename_entity` call.
 #[derive(Debug, PartialEq)]
 pub enum RenameOutcome {
@@ -1034,7 +1040,11 @@ impl Graph {
         }
         self.conn.execute(
             "INSERT INTO entities_fts(path, name, content) VALUES (?1, ?2, ?3)",
-            params![path, name, truncate_on_char_boundary(content, FTS_MAX_BYTES)],
+            params![
+                path,
+                name,
+                truncate_on_char_boundary(content, FTS_MAX_BYTES)
+            ],
         )?;
         Ok(())
     }
@@ -1179,11 +1189,11 @@ impl Graph {
             .collect::<Vec<_>>()
             .join(" OR ");
         let mut stmt = self.conn.prepare(
-            "SELECT path, content FROM entities_fts WHERE entities_fts MATCH ?1
+            "SELECT path, substr(content, 1, ?3) FROM entities_fts WHERE entities_fts MATCH ?1
              UNION
-             SELECT path, content FROM entities_fts WHERE instr(lower(path), lower(?2)) > 0",
+             SELECT path, substr(content, 1, ?3) FROM entities_fts WHERE instr(lower(path), lower(?2)) > 0",
         )?;
-        let rows = stmt.query_map(params![fts_query, route], |row| {
+        let rows = stmt.query_map(params![fts_query, route, TEXT_MATCH_CHARS], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let route_lower = route.to_lowercase();
@@ -1261,13 +1271,14 @@ impl Graph {
             .map(|term| format!("\"{term}\""))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let mut sql = "SELECT path, content FROM entities_fts WHERE entities_fts MATCH ?1 UNION SELECT path, content FROM entities_fts WHERE ".to_string();
-        let mut values = vec![Value::Text(fts_query)];
+        // ?2 limits the text scanned per row (see TEXT_MATCH_CHARS).
+        let mut sql = "SELECT path, substr(content, 1, ?2) FROM entities_fts WHERE entities_fts MATCH ?1 UNION SELECT path, substr(content, 1, ?2) FROM entities_fts WHERE ".to_string();
+        let mut values = vec![Value::Text(fts_query), Value::Integer(TEXT_MATCH_CHARS)];
         for (index, term) in terms.iter().enumerate() {
             if index > 0 {
                 sql.push_str(" OR ");
             }
-            sql.push_str(&format!("instr(lower(path), ?{}) > 0", index + 2));
+            sql.push_str(&format!("instr(lower(path), ?{}) > 0", index + 3));
             values.push(Value::Text(term.clone()));
         }
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1739,6 +1750,25 @@ mod tests {
     #[test]
     fn truncate_shorter_than_limit_is_identity() {
         assert_eq!(truncate_on_char_boundary("hello", 4000), "hello");
+    }
+
+    #[test]
+    fn text_matches_scan_only_the_start_of_large_files() {
+        let (g, _f) = tmp_graph();
+        let filler = "x ".repeat(TEXT_MATCH_CHARS as usize);
+        g.update_fts("/r/early.rs", "early.rs", &format!("invoice {filler}"))
+            .unwrap();
+        g.update_fts("/r/late.rs", "late.rs", &format!("{filler} invoice"))
+            .unwrap();
+        let paths: Vec<String> = g
+            .find_text_matches("invoice", None)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.path)
+            .collect();
+        // FTS finds both; the literal check reads only the first
+        // TEXT_MATCH_CHARS of each, so the late mention does not count.
+        assert_eq!(paths, ["/r/early.rs"]);
     }
 
     #[test]

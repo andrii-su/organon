@@ -232,7 +232,7 @@ class Refresher:
         if state == "changed" and not (is_sensitive(path) or is_ignored(path)):
             current = file_hash(path)
             text = extract_text(path, max_chars=FTS_MAX_CHARS) if current else None
-            if current and text and text.strip():
+            if current and text and text[:MAX_CHARS].strip():
                 index_file(path, text[:MAX_CHARS], current, db_path=self.vectors_db)
                 update_fts(self.graph_db, path, Path(path).name, text)
                 self._vector_hashes()[path] = current

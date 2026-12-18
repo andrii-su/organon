@@ -326,7 +326,8 @@ def run_once(
             continue
 
         text = extract_text(path, max_chars=FTS_MAX_CHARS)
-        if not text or not text.strip():
+        # Judged on the embedded head, as before the longer FTS text.
+        if not text or not text[:MAX_CHARS].strip():
             logger.debug("skipped (no text): %s", path)
             stats["skipped"] += 1
             # Mark/cache only files that were actually read: an unreadable or
