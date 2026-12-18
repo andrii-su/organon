@@ -13,12 +13,14 @@ pub mod config;
 pub mod engine;
 pub mod git;
 pub mod http;
+pub mod revisions;
 pub mod s3;
 mod state;
 pub mod webdav;
 
 pub use config::{SourceConfig, SourceKind};
 pub use engine::{SyncEngine, SyncOptions, SyncReport};
+pub use revisions::{mirrored_file, MirroredFile, SourceRevision};
 
 /// One file as the source sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,12 @@ pub struct RemoteObject {
     pub size: Option<u64>,
     /// Last modification, Unix seconds, when the source reports it.
     pub modified_at: Option<i64>,
+    /// Source revision that produced this version (a git commit id), when
+    /// the source reports it.
+    pub revision: Option<String>,
+    /// Who made that revision (a git commit author), when the source
+    /// reports it.
+    pub author: Option<String>,
 }
 
 /// A change reported by a source.

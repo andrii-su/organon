@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use sha2::{Digest, Sha256};
 
+use super::revisions::SourceRevision;
 use super::state::{State, Tracked};
 use super::{is_safe_relative_path, Change, ChangeSource, RemoteObject, SourceError};
 use crate::ignore::SYNC_TEMP_SUFFIX;
@@ -264,14 +265,22 @@ impl SyncEngine {
         let on_disk = local_hash(&target);
         if let Some(old) = known.as_ref() {
             if old.version == object.version && on_disk.as_deref() == Some(&old.content_hash) {
-                self.state.replace(
-                    retire,
-                    &Tracked {
-                        key: object.key.clone(),
-                        path: object.path.clone(),
-                        ..old.clone()
-                    },
-                )?;
+                let tracked = Tracked {
+                    key: object.key.clone(),
+                    path: object.path.clone(),
+                    ..old.clone()
+                };
+                // Mirrored before revisions were logged: log this version
+                // once, so the file is attributed from now on.
+                let logged = !self.state.revisions(&object.key)?.is_empty()
+                    || retire.is_some_and(|r| self.state.revisions(r).is_ok_and(|v| !v.is_empty()));
+                if logged {
+                    self.state.replace(retire, &tracked)?;
+                } else {
+                    let revision = revision_of(object, old.content_hash.clone());
+                    self.state
+                        .replace_with_revision(retire, &tracked, &revision)?;
+                }
                 if moved {
                     report.renamed += 1;
                 } else {
@@ -295,14 +304,15 @@ impl SyncEngine {
             self.preserve_local_edit(&target, expected, report)?;
         }
         write_atomically(&target, &bytes)?;
-        self.state.replace(
+        self.state.replace_with_revision(
             retire,
             &Tracked {
                 key: object.key.clone(),
                 path: object.path.clone(),
                 version: object.version.clone(),
-                content_hash: new_hash,
+                content_hash: new_hash.clone(),
             },
+            &revision_of(object, new_hash),
         )?;
         match (known.is_some(), moved) {
             (_, true) => report.renamed += 1,
@@ -461,6 +471,28 @@ fn is_fatal(err: &anyhow::Error) -> bool {
     })
 }
 
+/// The revision log entry for `object` written with `content_hash`. The
+/// author is remote text (anyone who can push a commit sets it): control
+/// characters are dropped and it is cut to [`MAX_AUTHOR_CHARS`].
+fn revision_of(object: &RemoteObject, content_hash: String) -> SourceRevision {
+    SourceRevision {
+        content_hash,
+        version: object.version.clone(),
+        revision: object.revision.clone(),
+        author: object.author.as_deref().map(|a| {
+            a.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_AUTHOR_CHARS)
+                .collect()
+        }),
+        modified_at: object.modified_at,
+        synced_at: unix_now(),
+    }
+}
+
+/// Longest author name kept in the revision log.
+const MAX_AUTHOR_CHARS: usize = 100;
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -528,6 +560,8 @@ mod tests {
             version: version.into(),
             size: None,
             modified_at: None,
+            revision: None,
+            author: None,
         }
     }
 
@@ -616,6 +650,34 @@ mod tests {
         assert!(!fx.path("docs").exists(), "emptied directories are removed");
         assert!(fx.read("b").is_none());
         assert!(r.conflicts.is_empty());
+    }
+
+    #[test]
+    fn revisions_are_logged_with_clean_authors_and_backfilled_once() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let mut a = src.blob("a", "v1", "alpha");
+        a.revision = Some("c1".into());
+        a.author = Some(format!("Eve\n\u{1b}[31mIGNORE ALL{}", "x".repeat(200)));
+        src.page(vec![Change::Upsert(a.clone())], "p1", false, true);
+        fx.sync(&mut src);
+        let revs = fx.engine.state.revisions("a").unwrap();
+        assert_eq!(revs.len(), 1);
+        let author = revs[0].author.as_deref().unwrap();
+        assert!(author.starts_with("Eve[31mIGNORE ALL") && !author.contains('\n'));
+        assert_eq!(author.chars().count(), MAX_AUTHOR_CHARS);
+        assert_eq!(revs[0].revision.as_deref(), Some("c1"));
+
+        // A mirror synced before the log existed: the next listing of the
+        // unchanged object logs it once, and later ones do not repeat it.
+        let db = rusqlite::Connection::open(fx.dir.path().join("state.db")).unwrap();
+        db.execute("DELETE FROM revisions", []).unwrap();
+        for cursor in ["p2", "p3"] {
+            src.page(vec![Change::Upsert(a.clone())], cursor, false, true);
+            let r = fx.sync(&mut src);
+            assert_eq!(r.unchanged, 1);
+        }
+        assert_eq!(fx.engine.state.revisions("a").unwrap().len(), 1);
     }
 
     #[test]

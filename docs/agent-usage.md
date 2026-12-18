@@ -87,9 +87,9 @@ Add this to your Claude Desktop `mcpServers` config:
 | `get_file_content` | Read file text, whole or as a line window (`start_line`, `end_line`, `max_chars`); reports `truncated` and `next_start_line` |
 | `build_context` | Assemble a compact context pack for a task description |
 | `find_duplicates` | Identify exact duplicate groups |
-| `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime |
+| `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime; in a source mirror, `source` and each event's `source_revision` / `source_author` |
 | `get_impact` | Reverse-dependency impact for a file |
-| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits; paths relative to the scope |
+| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits, and for a mirrored file its `source` (revision, author) with a warning; paths relative to the scope |
 | `list_saved_queries` | List persisted named queries |
 | `run_saved_query` | Execute a named query |
 | `list_by_lifecycle` | Filter entities by lifecycle state (active, stale, archived) |
