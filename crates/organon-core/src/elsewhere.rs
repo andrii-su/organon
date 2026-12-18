@@ -82,22 +82,21 @@ struct Worktree {
 /// git, or when git fails, the answer is empty: this is context, never a
 /// reason to fail a request.
 pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Elsewhere {
-    let Some(dir) = file.parent().filter(|_| window_days > 0) else {
+    if window_days == 0 {
+        return Elsewhere::default();
+    }
+    let Some(file) = resolve(file) else {
+        return Elsewhere::default();
+    };
+    // git needs an existing directory to run in.
+    let Some(dir) = file.ancestors().skip(1).find(|d| d.is_dir()) else {
         return Elsewhere::default();
     };
     let Some(own_root) = git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from) else {
         return Elsewhere::default();
     };
-    let own_root = canonical(&own_root);
-    // The file may not exist yet (only on another branch): resolve its
-    // directory, which does, so `/var/..` and `/private/var/..` (macOS) or a
-    // symlinked checkout still match the root git reports.
-    let Some(name) = file.file_name() else {
-        return Elsewhere::default();
-    };
-    let Ok(rel) = canonical(dir)
-        .join(name)
-        .strip_prefix(&own_root)
+    let Ok(rel) = file
+        .strip_prefix(canonical(&own_root))
         .map(Path::to_path_buf)
     else {
         return Elsewhere::default();
@@ -358,6 +357,26 @@ fn git_until(dir: &Path, args: &[&str], deadline: Instant) -> Option<Option<Stri
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }))
+}
+
+/// `path` with symlinks resolved, as git's `--show-toplevel` reports the
+/// root (`/private/var` for `/var` on macOS, a symlinked checkout's target,
+/// `AGENTS.md` for a `CLAUDE.md` link). The file, and even its directories,
+/// may exist only on another branch: the nearest existing ancestor is
+/// resolved and the rest appended. `None` for a path ending in `..`.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Some(real);
+    }
+    let mut missing = Vec::new();
+    let mut base = path;
+    loop {
+        missing.push(base.file_name()?);
+        base = base.parent()?;
+        if let Ok(real) = std::fs::canonicalize(base) {
+            return Some(missing.iter().rev().fold(real, |p, name| p.join(name)));
+        }
+    }
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -668,7 +687,25 @@ mod tests {
             let via_link = changes_elsewhere(&link.join("u.rs"), 14, Duration::from_secs(10));
             let names: Vec<_> = via_link.changes.iter().map(|c| c.branch.as_str()).collect();
             assert_eq!(names, ["main"]);
+            // A symlinked file is checked as its target.
+            std::os::unix::fs::symlink("a.rs", me.join("alias.rs")).unwrap();
+            let alias = changes_elsewhere(&me.join("alias.rs"), 14, Duration::from_secs(10));
+            assert!(
+                alias.changes.iter().any(|c| c.branch == "busy"),
+                "{alias:?}"
+            );
+            std::fs::remove_file(me.join("alias.rs")).unwrap();
         }
+
+        // A file in a directory that exists only on another branch.
+        std::fs::create_dir_all(upstream.join("newmod")).unwrap();
+        std::fs::write(upstream.join("newmod/x.rs"), "new\n").unwrap();
+        git(&upstream, &["add", "newmod"]);
+        git(&upstream, &["commit", "-qm", "feat: newmod"]);
+        git(&me, &["fetch", "-q"]);
+        let new_dir = changes_elsewhere(&me.join("newmod/x.rs"), 14, Duration::from_secs(10));
+        let names: Vec<_> = new_dir.changes.iter().map(|c| c.branch.as_str()).collect();
+        assert_eq!(names, ["main"]);
 
         // Glob characters in a path are literal: `[c].rs` is not `c.rs`.
         std::fs::write(me.join("src/[c].rs"), "1\n").unwrap();
