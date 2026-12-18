@@ -7,6 +7,18 @@ Notes for agents working on this repo. Keep them short and current.
 - Rust workspace (`crates/`): `cargo fmt --all -- --check`, `cargo clippy`, `cargo test`.
 - Python indexer (`ai/`, tests in `tests/`): `uv run --locked --group dev pytest`.
   Use Python 3.11 (as CI does). Newer Pythons may lack wheels, e.g. onnxruntime.
+- Paseo pod without a C compiler: `rusqlite` (bundled SQLite) needs one. Use
+  zig from PyPI (`uv pip install ziglang` into a venv under `/workspace`) and
+  wrapper scripts `cc`/`c++`/`ar` that run `zig cc -target
+  x86_64-linux-gnu.2.36` and drop `--target=*`; set `CC`, `CXX`, `AR` and
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` to them. A cold `cargo build
+  --tests -j2` takes about 8 minutes.
+- With `CARGO_TARGET_DIR` outside the repo, set `ORGANON_PYTHON_PROJECT=<repo>`
+  for `cargo test`; `tests/python_root.rs` still fails there because it needs
+  the binary inside the repo (CI covers it).
+- Agent cost and latency per MCP call: `tools/mcp_cost.py <binary> <scope>
+  <calls.json>`. Baseline and use cases: `docs/agent-use-cases.md`. Progress
+  log: `docs/progress.md`.
 - Branch names and PR titles are checked by `.github/workflows/repo-policy.yml`:
   `<type>/<slug>` branches and Conventional Commit titles (`type(scope): subject`).
 

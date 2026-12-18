@@ -1,0 +1,113 @@
+# Agent use cases and metrics
+
+What coding agents need from Organon, where they spend tokens, and how we
+measure whether a tool helps. Facts carry a source; our own measurements say
+how they were taken. Sources were checked on 2026-12-18.
+
+## How agents gather context today
+
+- **Claude Code** searches on demand with glob, grep, head and tail instead of a
+  vector index, and loads `CLAUDE.md` up front. Exploration subagents may read
+  tens of thousands of tokens and return a 1–2k token summary.
+  ([Anthropic: effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents))
+  The docs recommend a code-intelligence plugin for definitions and references,
+  and subagents because "exploring a large codebase fills your context with file
+  reads". ([Claude Code: common workflows](https://code.claude.com/docs/en/common-workflows))
+- **Cursor** keeps a Merkle tree of file hashes, re-syncs only changed subtrees
+  and embeds in the background; reusing a teammate's index cut median time to
+  first query from 7.87 s to 525 ms.
+  ([Cursor: secure codebase indexing](https://cursor.com/blog/secure-codebase-indexing))
+- **Aider** sends a repo map: files and their key symbols (tree-sitter), ranked
+  on the file dependency graph, inside a token budget (`--map-tokens`, 1k by
+  default). ([Aider: repo map](https://aider.chat/docs/repomap.html))
+- **Codex** reads `AGENTS.md` files from the repo root down to the working
+  directory, capped at 32 KiB in total.
+  ([Codex: AGENTS.md](https://learn.chatgpt.com/docs/agent-configuration/agents-md))
+- **SWE-agent** found that interface design changes results: search returns at
+  most 50 hits (else "narrow the query"), and a 100-line file window beat both
+  30 lines and whole files (18.0 % vs 14.3 % vs 12.7 % on SWE-bench Lite).
+  ([SWE-agent paper](https://arxiv.org/html/2405.15793))
+- **Paseo** orchestrates these agents and adds no context gathering of its own,
+  so Organon reaches Paseo agents through their MCP config.
+  ([Paseo docs](https://paseo.sh/docs))
+
+## Where the tokens go
+
+- Input tokens, mostly re-read accumulated context, drive the cost of agent runs;
+  runs on the same task differ up to 30×, and in costlier models about half of
+  all actions repeat work on a file already seen.
+  ([Token cost study on SWE-bench Verified](https://arxiv.org/html/2604.22750v2))
+- Claude Code warns above 10k tokens of MCP output and cuts at 25k
+  (`MAX_MCP_OUTPUT_TOKENS`); larger output goes to a file.
+  ([Claude Code: MCP](https://code.claude.com/docs/en/mcp))
+- Anthropic's tool-writing guidance: paginate, filter and truncate with a hint
+  on how to get more; offer a concise response format (72 vs 206 tokens in their
+  example); return meaningful names, not UUIDs.
+  ([Anthropic: writing tools for agents](https://www.anthropic.com/engineering/writing-tools-for-agents))
+- MCP: tool results with an `outputSchema` must match it, and should repeat the
+  JSON as text. Pagination cursors are defined for list methods only, so a tool
+  pages through its own arguments (`limit`/`offset` or a cursor field).
+  ([MCP spec 2025-11-25: tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools),
+  [pagination](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/pagination))
+
+## Use cases
+
+The questions an agent asks, in the order it asks them, and the tool that
+should answer each in one call.
+
+| # | Question before or during a change | Today | Target |
+|---|---|---|---|
+| U1 | Which files implement X? | `search_files`, `query_files` | ranked paths, no content, ≤ 50 hits |
+| U2 | What breaks if I change this file? | `get_impact` | dependents first, risk, stale-index warning |
+| U3 | Which tests cover it, how do I run them? | CLI `related-tests` only | in the pre-edit brief |
+| U4 | Who changed it recently, and why? | `get_history` (watcher events, text diffs) | last commits: author, age, subject |
+| U5 | Is it live code or dead? | `get_entity` lifecycle | in the pre-edit brief |
+| U6 | Show me the relevant part of the file | `get_file_content` (whole file) | line ranges, truncation with a hint |
+| U7 | Give me a starting pack for a task | `build_context` | within budget, no repeated paths |
+| U8 | What changed since I last looked? | `query_history_events` | paged events since a time |
+
+U2–U5 are asked together before every edit. Today they take four calls
+(`get_entity`, `get_impact`, `get_history`, CLI `related-tests`); one
+`prepare_edit` call should answer them.
+
+## Metrics
+
+Measured with `tools/mcp_cost.py` (one MCP session, median of runs after a
+warm-up call; tokens ≈ bytes / 4):
+
+- **Tokens per answer** for each use case: bytes of text content the model reads.
+- **Calls per question**: tool calls to answer U2–U5 for one file.
+- **Latency**: median milliseconds per call, warm session.
+- **Correctness signals**: dependents found vs `grep` for the module name;
+  stale-index warnings when the disk differs from the index.
+
+### Baseline (main at f5dc692, 2026-12-18)
+
+Organon's own repo (130 files), debug build, 6-core pod, warm session:
+
+| Call | ms | bytes | ≈ tokens |
+|---|---:|---:|---:|
+| `get_entity` graph.rs | 4 | 501 | 125 |
+| `get_impact` graph.rs | 6 | 400 | 100 |
+| `get_history` graph.rs | 4 | 438 | 109 |
+| `get_file_content` graph.rs (1940 lines) | 74 | 33 468 | 8 367 |
+| `search_files` fts | 9 | 309 | 77 |
+| `search_files` hybrid | 6 508 | 1 323 | 330 |
+| `build_context` query | 4 020 | 11 994 | 2 998 |
+| `build_context` seed path | 4 558 | 13 801 | 3 450 |
+| `graph_stats` | 75 | 234 | 58 |
+
+Findings:
+
+1. Every vector search starts a new Python process and loads the embedding
+   model: 4–6.5 s per call. A long-lived worker should bring this under 100 ms.
+2. `get_file_content` returns whole files (8k tokens for graph.rs) and starts
+   Python even for plain text. Agents need line ranges (SWE-agent's 100-line
+   window).
+3. Rust `use crate::…` imports are not in the relation graph (only `mod`
+   edges), so `get_impact` on `graph.rs` reports 1 dependent while 20 files
+   reference `graph::` (`grep -rl`).
+4. Pre-edit questions take four calls; the CLI already has `related-tests` and
+   `plan`, but MCP clients cannot reach them.
+
+Follow-up PRs report their numbers against this table.
