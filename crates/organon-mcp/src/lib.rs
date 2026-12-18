@@ -1450,6 +1450,9 @@ impl McpService {
         } else {
             limit.saturating_mul(4).max(4)
         };
+        // Every caller (tools, saved queries, `query_files` semantic
+        // candidates) gets the full-text fallback; the tools also report it.
+        let (mode, _) = runnable_search_mode(mode, python_layer_lookup);
 
         if matches!(mode, SearchMode::Vector | SearchMode::Hybrid) {
             let (results, stats) =
@@ -1975,7 +1978,20 @@ fn remediation_hint(message: &str) -> String {
 
 /// Warning returned when semantic search was asked for without a Python layer.
 const NO_PYTHON_FTS_WARNING: &str = "semantic search needs the Organon Python layer, \
-     which this installation lacks; used full-text search (mode \"fts\") instead";
+     which this installation lacks; used full-text search (mode \"fts\") instead. The \
+     full-text index is built by the Python indexer, so it is empty unless another \
+     organon (e.g. an indexer sidecar) indexed this workspace";
+
+/// Where the Python layer is, for deciding whether semantic search can run.
+/// An explicit `ORGANON_PYTHON_PROJECT` always counts as present: if it is
+/// wrong, the search reports that misconfiguration instead of silently
+/// falling back to full-text search.
+fn python_layer_lookup() -> Result<()> {
+    if std::env::var_os("ORGANON_PYTHON_PROJECT").is_some_and(|v| !v.is_empty()) {
+        return Ok(());
+    }
+    python::trusted_python_project_root().map(|_| ())
+}
 
 /// The search mode to run: vector and hybrid need the Python layer, so when
 /// it cannot be found they fall back to full-text search with a warning
@@ -2161,10 +2177,8 @@ impl OrganonMcpServer {
         &self,
         Parameters(req): Parameters<SearchFilesRequest>,
     ) -> Result<Json<SearchFilesResponse>, String> {
-        let (mode, fallback) = runnable_search_mode(
-            req.mode.unwrap_or(SearchMode::Vector),
-            python::trusted_python_project_root,
-        );
+        let (mode, fallback) =
+            runnable_search_mode(req.mode.unwrap_or(SearchMode::Vector), python_layer_lookup);
         let explain = req.explain.unwrap_or(false);
         let metadata_filter = build_find_filter(
             req.state,
@@ -2206,10 +2220,8 @@ impl OrganonMcpServer {
         let limit = req.limit.unwrap_or(10);
         let metadata_filter = build_find_filter(req.state, req.extension, None, None, limit)
             .map_err(|e| e.to_string())?;
-        let (mode, fallback) = runnable_search_mode(
-            req.mode.unwrap_or(SearchMode::Hybrid),
-            python::trusted_python_project_root,
-        );
+        let (mode, fallback) =
+            runnable_search_mode(req.mode.unwrap_or(SearchMode::Hybrid), python_layer_lookup);
         self.service
             .build_context(BuildContextParams {
                 query: req.query.as_deref(),
