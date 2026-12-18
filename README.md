@@ -75,6 +75,26 @@ risk: high — 7 dependents, 3 direct
 
 **Same repo. The agent just stops guessing.**
 
+### When to use Organon, and when grep
+
+Measured with live agents (Claude Code, headless, this repository; details
+in [docs/agent-use-cases.md](docs/agent-use-cases.md#live-agent-findings-owner-2026-12-18-and-the-tasks-that-track-them)):
+
+- **Use Organon for what grep cannot answer:** what depends on a file
+  (`get_impact`: transitive and in-function imports, in one call), the
+  pre-edit brief (`prepare_edit`: dependents, tests, recent commits,
+  lifecycle, other worktrees changing the same file), change history, and
+  lifecycle.
+- **Use grep for plain text search for now.** With Organon forced for
+  everything, agents got the same answers at 1.2–5.7× the cost and 2.5–4× the
+  turns: `search_files` returned paths only, so every hit meant reading the
+  file. Matching lines in search results, a symbol lookup and
+  function-sized file reads are being added; this section changes when
+  they land.
+- Agents with both available tend to use grep alone: MCP tools are often
+  loaded on demand, grep is already there. Name the Organon tools you want
+  used in the agent's instructions (see [docs/agent-usage.md](docs/agent-usage.md)).
+
 ```text
 ┌────────────────────────────────────────────────────────┐
 │  LIFECYCLE       Born → Active → Dormant → Archived → Dead │
