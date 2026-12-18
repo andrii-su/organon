@@ -54,7 +54,9 @@ pub fn scan(
     // Files are read and hashed in parallel; one writer stores them in
     // batches, one transaction each, holding the graph lock per batch only.
     let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Result<(Entity, Option<String>)>)>(
-        WRITE_BATCH * 4,
+        // Bounded so a scan holds at most ~2 batches of snapshot text
+        // (≤ 256 KB per file) in memory.
+        WRITE_BATCH,
     );
     std::thread::scope(|scope| {
         let skipped = &skipped;

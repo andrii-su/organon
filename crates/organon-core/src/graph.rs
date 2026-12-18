@@ -459,7 +459,14 @@ impl Graph {
         &self,
         files: &[(Entity, Option<String>)],
     ) -> Result<Vec<(String, anyhow::Error)>> {
-        let tx = self.conn.unchecked_transaction()?;
+        // IMMEDIATE takes the write lock up front, waiting through the busy
+        // timeout. A deferred transaction would read first and then fail
+        // without waiting (SQLITE_BUSY_SNAPSHOT) if another process (the MCP
+        // server's freshness refresh) committed meanwhile, losing the batch.
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut failed = Vec::new();
         for (entity, text) in files {
             if let Err(e) = self.upsert_with_origin(entity, true, &|| text.clone()) {
