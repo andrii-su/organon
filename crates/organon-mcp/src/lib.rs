@@ -409,6 +409,10 @@ pub struct ContextPack {
     pub budget_chars: usize,
     pub items: Vec<ContextItem>,
     pub total_candidates: usize,
+    /// Why the pack may be weaker than asked, e.g. semantic search was
+    /// unavailable and full-text search was used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1679,6 +1683,7 @@ impl McpService {
             budget_chars,
             items,
             total_candidates,
+            warnings: Vec::new(),
         })
     }
 
@@ -1968,6 +1973,27 @@ fn remediation_hint(message: &str) -> String {
     }
 }
 
+/// Warning returned when semantic search was asked for without a Python layer.
+const NO_PYTHON_FTS_WARNING: &str = "semantic search needs the Organon Python layer, \
+     which this installation lacks; used full-text search (mode \"fts\") instead";
+
+/// The search mode to run: vector and hybrid need the Python layer, so when
+/// it cannot be found they fall back to full-text search with a warning
+/// instead of failing (a binary-only install, e.g. a release archive or a
+/// container without the Python environment).
+fn runnable_search_mode<T, E>(
+    mode: SearchMode,
+    python_root: impl FnOnce() -> std::result::Result<T, E>,
+) -> (SearchMode, Option<String>) {
+    match mode {
+        SearchMode::Fts => (mode, None),
+        SearchMode::Vector | SearchMode::Hybrid => match python_root() {
+            Ok(_) => (mode, None),
+            Err(_) => (SearchMode::Fts, Some(NO_PYTHON_FTS_WARNING.to_string())),
+        },
+    }
+}
+
 fn bridge_invocation(root: &Path) -> python::PythonInvocation {
     python::python_invocation_in(root, &["-m", "ai.bridge"])
 }
@@ -2129,13 +2155,16 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for per-hit score breakdown."
+        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for per-hit score breakdown. Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
     )]
     async fn search_files(
         &self,
         Parameters(req): Parameters<SearchFilesRequest>,
     ) -> Result<Json<SearchFilesResponse>, String> {
-        let mode = req.mode.unwrap_or(SearchMode::Vector);
+        let (mode, fallback) = runnable_search_mode(
+            req.mode.unwrap_or(SearchMode::Vector),
+            python::trusted_python_project_root,
+        );
         let explain = req.explain.unwrap_or(false);
         let metadata_filter = build_find_filter(
             req.state,
@@ -2158,7 +2187,10 @@ impl OrganonMcpServer {
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
-                    warnings: refresh_warning(refresh).into_iter().collect(),
+                    warnings: fallback
+                        .into_iter()
+                        .chain(refresh_warning(refresh))
+                        .collect(),
                 })
             })
             .map_err(|e| e.to_string())
@@ -2174,6 +2206,10 @@ impl OrganonMcpServer {
         let limit = req.limit.unwrap_or(10);
         let metadata_filter = build_find_filter(req.state, req.extension, None, None, limit)
             .map_err(|e| e.to_string())?;
+        let (mode, fallback) = runnable_search_mode(
+            req.mode.unwrap_or(SearchMode::Hybrid),
+            python::trusted_python_project_root,
+        );
         self.service
             .build_context(BuildContextParams {
                 query: req.query.as_deref(),
@@ -2181,10 +2217,13 @@ impl OrganonMcpServer {
                 path_prefix: req.path_prefix.as_deref(),
                 budget_chars: req.budget_chars.unwrap_or(12000),
                 limit,
-                mode: req.mode.unwrap_or(SearchMode::Hybrid),
+                mode,
                 metadata_filter: &metadata_filter,
             })
-            .map(Json)
+            .map(|mut pack| {
+                pack.warnings.extend(fallback);
+                Json(pack)
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -2864,6 +2903,24 @@ mod tests {
         let w = svc.get_file_window(file.to_str().unwrap(), capped).unwrap();
         assert!(w.truncated);
         assert_eq!(w.next_start_line, Some(w.end_line + 1));
+    }
+
+    #[test]
+    fn semantic_modes_fall_back_to_fts_without_the_python_layer() {
+        let missing = || Err::<(), _>("no python layer");
+        let found = || Ok::<_, ()>(());
+        for mode in [SearchMode::Vector, SearchMode::Hybrid] {
+            let (run, warning) = runnable_search_mode(mode, missing);
+            assert!(matches!(run, SearchMode::Fts));
+            assert!(warning.unwrap().contains("full-text"));
+            let (run, warning) = runnable_search_mode(mode, found);
+            assert_eq!(std::mem::discriminant(&run), std::mem::discriminant(&mode));
+            assert!(warning.is_none());
+        }
+        let (run, warning) = runnable_search_mode(SearchMode::Fts, || -> Result<(), ()> {
+            panic!("FTS never needs the Python layer")
+        });
+        assert!(matches!(run, SearchMode::Fts) && warning.is_none());
     }
 
     fn temp_scoped_service(scope: &str) -> (McpService, Graph, NamedTempFile) {

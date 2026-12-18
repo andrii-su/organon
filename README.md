@@ -111,7 +111,8 @@ uv sync                 # Python AI layer (fastembed, lancedb, ...)
 Prebuilt binaries for macOS and Linux are attached to each
 [GitHub Release](https://github.com/andrii-su/organon/releases) (the graph,
 lifecycle, history, and impact tools run from the binary alone; semantic vector
-search needs the Python layer).
+search needs the Python layer, and without it `search_files` and `build_context`
+use full-text search and say so in `warnings`).
 
 Each pull request merged into `main` receives a SemVer patch release after CI
 and package smoke checks pass. The release tag points to a version-synchronized
