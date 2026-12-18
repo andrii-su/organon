@@ -273,3 +273,38 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   is under "Open questions".
 - Environment: the Stop hook cannot find `cargo` (the toolchain is only on
   PATH after `source /workspace/rust/env.sh`); pre-commit passes with it.
+
+### Live-agent benchmark (owner's asks A–F)
+
+The owner's Sonnet 5.5 runs: agents ignored organon (deferred MCP tools), and
+when forced to use it they paid more than grep (T1 $0.34 vs $0.06, 17 vs 4
+turns): search_files returned paths, then whole-file reads of 17–32K chars
+followed. Numbers below are `tools/agent_bench.py` organon calls / chars /
+recall on this repo (indexed copy of `main`), before → after.
+
+| Ask | PR | Task | Before | After |
+|---|---|---|---|---|
+| serverInfo said rmcp 3.14.0 | #293 (merged) | — | — | `organon` + crate version |
+| A matching lines in search_files | #298 | T1 risk levels | 1 / 689 / 0.00 | 1 / 3,016 / 1.00 |
+| | | T4 `*.pem` patterns | 1 / 785 / 0.75 | 1 / 2,406 / 1.00 |
+| B `find_symbol` | #299 | T3 CLI → bridge | tool missing | 2 / 6,282 / 1.00 |
+| C `get_file_content symbol`, 6k default cap | #299 | C get_impact | 1 / 20,835 / 0.00 | 1 / 2,596 / 1.00 |
+| | | graph.rs, no range | ~21K chars | 5,995 + hint |
+| D small explain | #294 | D hybrid + explain | 1 / 9,445 | 1 / 3,492 |
+| E bench updates | #296 | U1, U7 | xfail | ok (979, 4,271) |
+| F README positioning | #297 | — | — | grep for text, organon for impact |
+
+Also: #295 fixes a flaky bridge test ("Text file busy", 4 in 40 runs on
+`main`, 0 in 40 with the fix).
+
+Merge order: #296 first (#298 and #299 touch the same bench file and
+report XPASS until it merges; I rebase them after), then #298, #299, #294,
+#295, #297 in any order; #292 and #287 are independent.
+
+Homelab #385 (draft) now pins organon 1.4.71, the first image with #288
+(full-text fallback without Python); ready for review.
+
+Open: the agents ignored organon because Claude Code defers MCP tools
+behind ToolSearch. A short "use organon for X" line in the project
+CLAUDE.md, or a skill, may matter more than any tool change; worth one
+live run after A–C merge.
