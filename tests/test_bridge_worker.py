@@ -21,7 +21,9 @@ def _serve(lines: list[str], idle_seconds: float = 5.0) -> list[dict]:
         assert serve(read_fd, out, idle_seconds) == 0
     finally:
         os.close(read_fd)
-    return [json.loads(line) for line in out.getvalue().splitlines()]
+    ready, *replies = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert ready == {"ready": True}
+    return replies
 
 
 def test_answers_each_request_in_order(tmp_path):
@@ -70,4 +72,14 @@ def test_worker_process_keeps_stdout_for_replies(tmp_path):
         timeout=60,
         check=True,
     )
-    assert json.loads(proc.stdout)["ok"]["content"] == "alpha"
+    ready, reply = proc.stdout.splitlines()
+    assert json.loads(ready) == {"ready": True}
+    assert json.loads(reply)["ok"]["content"] == "alpha"
+
+
+def test_unserializable_result_is_an_error_reply(monkeypatch):
+    import ai.bridge
+
+    monkeypatch.setattr(ai.bridge, "_run", lambda args: {"x": object()})
+    replies = _serve([json.dumps({"op": "anything"})])
+    assert "TypeError" in replies[0]["error"]

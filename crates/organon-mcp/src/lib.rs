@@ -1619,15 +1619,37 @@ impl McpService {
         // Resolve the AI layer only from ORGANON_PYTHON_PROJECT or the binary's
         // own location, never from the workspace the server was started in.
         let root = python::trusted_python_project_root()?;
-        let mut worker = self.bridge_worker.lock_recover();
-        let worker = worker.get_or_insert_with(|| {
-            let mut invocation = bridge_invocation(&root);
-            invocation.args.push("--serve".to_string());
-            BridgeWorker::new(invocation, self.bridge_env(), BRIDGE_WORKER_TIMEOUT)
+        // One worker serves one request at a time. A concurrent call does not
+        // queue behind it (a long request would stall every tool): it runs a
+        // one-shot bridge instead.
+        let mut guard = match self.bridge_worker.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!("bridge worker busy; using a one-shot bridge call");
+                return self.python_bridge_once(&root, args);
+            }
+        };
+        let worker = guard.get_or_insert_with(|| {
+            let invocations = std::iter::once(bridge_invocation(&root))
+                .chain(fallback_bridge_invocations(&root))
+                .map(|mut invocation| {
+                    invocation.args.push("--serve".to_string());
+                    invocation
+                })
+                .collect();
+            BridgeWorker::new(invocations, self.bridge_env(), BRIDGE_WORKER_TIMEOUT)
         });
-        match worker.request(args) {
+        let result = worker.request(args);
+        drop(guard);
+        match result {
             Ok(output) => Ok(output),
-            Err(WorkerError::Remote(message)) => bail!("python error: {message}"),
+            Err(WorkerError::Remote(message)) => {
+                bail!("python error: {message}{}", remediation_hint(&message))
+            }
+            // Running the request again one-shot would hang the same way,
+            // with no time limit.
+            Err(err @ WorkerError::Timeout(_)) => bail!("{err}"),
             Err(err @ WorkerError::Transport(_)) => {
                 debug!("{err}; using a one-shot bridge call");
                 self.python_bridge_once(&root, args)
@@ -1687,14 +1709,22 @@ impl McpService {
         };
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let hint = if stderr.contains("No module named") {
-                format!("\n{}", python::python_remediation())
-            } else {
-                String::new()
-            };
-            bail!("python error (exit {}):\n{stderr}{hint}", out.status);
+            bail!(
+                "python error (exit {}):\n{stderr}{}",
+                out.status,
+                remediation_hint(&stderr)
+            );
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// Setup advice when Python failed for lack of a package.
+fn remediation_hint(message: &str) -> String {
+    if message.contains("No module named") {
+        format!("\n{}", python::python_remediation())
+    } else {
+        String::new()
     }
 }
 

@@ -114,16 +114,20 @@ def serve(in_fd: int | None = None, out=None, idle_seconds: float = DEFAULT_IDLE
     """Answer line-delimited JSON requests until EOF or an idle timeout."""
     in_fd = sys.stdin.fileno() if in_fd is None else in_fd
     out = sys.stdout if out is None else out
+    # Tells the caller this layer speaks the protocol; a layer without
+    # worker mode exits before writing it.
+    out.write(json.dumps({"ready": True}) + "\n")
+    out.flush()
     for line in _read_lines(in_fd, idle_seconds):
         if not line.strip():
             continue
         try:
             # Libraries that print (download progress) must not corrupt replies.
             with contextlib.redirect_stdout(sys.stderr):
-                reply = {"ok": _run(json.loads(line))}
+                text = json.dumps({"ok": _run(json.loads(line))})
         except Exception as e:  # one bad request must not end the worker
-            reply = {"error": f"{type(e).__name__}: {e}"}
-        out.write(json.dumps(reply) + "\n")
+            text = json.dumps({"error": f"{type(e).__name__}: {e}"})
+        out.write(text + "\n")
         out.flush()
     return 0
 
