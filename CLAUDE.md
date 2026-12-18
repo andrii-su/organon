@@ -7,6 +7,8 @@ Notes for agents working on this repo. Keep them short and current.
 - Rust workspace (`crates/`): `cargo fmt --all -- --check`, `cargo clippy`, `cargo test`.
 - Python indexer (`ai/`, tests in `tests/`): `uv run --locked --group dev pytest`.
   Use Python 3.11 (as CI does). Newer Pythons may lack wheels, e.g. onnxruntime.
+  Set `UV_PYTHON=3.11` (and a venv outside the repo) in every shell: a bare
+  `uv run` creates `.venv` in the worktree with the newest Python.
 - Paseo pod without a C compiler: `rusqlite` (bundled SQLite) needs one. Use
   zig from PyPI (`uv pip install ziglang` into a venv under `/workspace`) and
   wrapper scripts `cc`/`c++`/`ar` that run `zig cc -target
