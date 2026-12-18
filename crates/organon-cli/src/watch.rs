@@ -100,20 +100,32 @@ pub(crate) fn cmd_watch(
     // deleted in the meantime, which the upsert-only scan never does.
     // An empty DB (first start) has nothing to repair; the scan indexes it.
     let has_entities = graph.lock_recover().entity_count().unwrap_or(0) > 0;
-    for root in watch_roots.iter().filter(|_| has_entities) {
+    // A successful reconcile leaves the root as fresh as a full scan would
+    // (it re-reads every new or size/mtime-changed file), so the scan skips
+    // it instead of hashing every file again. With git timestamps the
+    // stored mtime is not the disk mtime and reconcile only sees size
+    // changes, so those roots are always scanned.
+    let mut reconciled = vec![false; watch_roots.len()];
+    for (i, root) in watch_roots.iter().enumerate().filter(|_| has_entities) {
         match organon_core::freshness::reconcile(
             &graph,
             &root.path,
             &root.ignore_set,
             config.watch.use_git_timestamps,
         ) {
-            Ok(s) if s.removed + s.renamed > 0 => eprintln!(
-                "reconciled {}: {} renamed, {} removed",
-                root.path.display(),
-                s.renamed,
-                s.removed
-            ),
-            Ok(_) => {}
+            Ok(s) => {
+                if s.added + s.updated + s.removed + s.renamed > 0 {
+                    eprintln!(
+                        "reconciled {}: {} added, {} updated, {} renamed, {} removed",
+                        root.path.display(),
+                        s.added,
+                        s.updated,
+                        s.renamed,
+                        s.removed
+                    );
+                }
+                reconciled[i] = s.errors == 0 && !config.watch.use_git_timestamps;
+            }
             Err(e) => eprintln!("warning: reconcile failed for {}: {e}", root.path.display()),
         }
     }
@@ -123,7 +135,11 @@ pub(crate) fn cmd_watch(
         skipped: 0,
         errors: 0,
     };
-    for root in &watch_roots {
+    for (root, _) in watch_roots
+        .iter()
+        .zip(&reconciled)
+        .filter(|(_, done)| !**done)
+    {
         let root_stats = scanner::scan(
             root.path.to_string_lossy().as_ref(),
             Arc::clone(&graph),
@@ -135,10 +151,16 @@ pub(crate) fn cmd_watch(
         stats.skipped += root_stats.skipped;
         stats.errors += root_stats.errors;
     }
-    eprintln!(
-        "indexed {} files ({} skipped, {} errors)",
-        stats.indexed, stats.skipped, stats.errors
-    );
+    let up_to_date = reconciled.iter().filter(|done| **done).count();
+    if up_to_date < watch_roots.len() {
+        eprintln!(
+            "indexed {} files ({} skipped, {} errors)",
+            stats.indexed, stats.skipped, stats.errors
+        );
+    }
+    if up_to_date > 0 {
+        eprintln!("{up_to_date} root(s) up to date after reconcile; full scan skipped");
+    }
 
     if detect_renames {
         for root in &watch_roots {
