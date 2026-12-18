@@ -1132,7 +1132,16 @@ impl Graph {
     /// Phrases are OR-ed: a file needs any of them, and bm25 ranks files
     /// matching more (and rarer) words first. With AND, a natural-language
     /// query matched only files containing every word, usually none.
-    pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
+    ///
+    /// `path_prefix` keeps only paths starting with it, before the `LIMIT`:
+    /// with OR-ed words, common words match files everywhere in the index,
+    /// and filtering after the limit could leave no in-scope hits.
+    pub fn fts_search(
+        &self,
+        query: &str,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, f64)>> {
         let Some(fts_query) = fts_any_term_query(query) else {
             return Ok(vec![]);
         };
@@ -1140,10 +1149,11 @@ impl Graph {
             "SELECT path, bm25(entities_fts) AS score
              FROM entities_fts
              WHERE entities_fts MATCH ?1
+               AND (?3 IS NULL OR substr(path, 1, length(?3)) = ?3)
              ORDER BY score
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
+        let rows = stmt.query_map(params![fts_query, limit as i64, path_prefix], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?;
         let results: rusqlite::Result<Vec<_>> = rows.collect();
@@ -1781,7 +1791,7 @@ mod tests {
         g.update_fts("/r/notes.md", "notes.md", "search-mode notes")
             .unwrap();
         let top = |q: &str| {
-            g.fts_search(q, 5)
+            g.fts_search(q, None, 5)
                 .unwrap()
                 .first()
                 .map(|(path, _)| path.clone())
@@ -1795,7 +1805,25 @@ mod tests {
             top("how does the watcher skip ignored files").as_deref(),
             Some("/r/watch.rs")
         );
-        assert!(g.fts_search("?!", 5).unwrap().is_empty());
+        assert!(g.fts_search("?!", None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fts_search_applies_the_path_prefix_before_the_limit() {
+        let (g, _f) = tmp_graph();
+        for i in 0..5 {
+            let path = format!("/other/f{i}.md");
+            g.update_fts(&path, "f.md", "files files files").unwrap();
+        }
+        g.update_fts("/proj/watch.rs", "watch.rs", "the watcher skips files")
+            .unwrap();
+        // The other files rank higher for "files" and would fill a limit of 2.
+        let hits = g.fts_search("files", Some("/proj/"), 2).unwrap();
+        assert_eq!(
+            hits.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["/proj/watch.rs"]
+        );
+        assert_eq!(g.fts_search("files", None, 2).unwrap().len(), 2);
     }
 
     #[test]
