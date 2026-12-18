@@ -71,7 +71,10 @@ Notes per provider, from their docs:
   servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
   `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
   across renames). Collection ETags change when anything below changes, so an
-  unchanged collection ETag lets the walk skip that subtree. RFC 6578
+  unchanged collection ETag lets the walk skip that subtree. `WebDavSource`
+  keeps the root ETag in its cursor on servers that report `oc:fileid`
+  (Nextcloud, ownCloud): an unchanged root ends the sync after one request;
+  other servers are walked every time. RFC 6578
   `sync-collection` gives real deltas where the server supports it; it
   reports removed members as 404 and truncation as 507.
   ([RFC 6578](https://www.rfc-editor.org/rfc/rfc6578.html),
@@ -106,7 +109,8 @@ Notes per provider, from their docs:
 1. Engine, trait and state (this change).
 2. Git adapter: mirror a branch or remote without checking it out.
 3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server (done).
-   Next: skip subtrees whose collection ETag is unchanged; RFC 6578 deltas.
+   An unchanged Nextcloud root ends a sync after one request (done). Next:
+   skip unchanged subtrees (needs the previous listing); RFC 6578 deltas.
 4. `[[sources]]` config and `organon source sync <name>`; `organon watch`
    syncs configured sources on an interval.
 5. Change history from sources: record the remote author and commit/revision
