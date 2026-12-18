@@ -6,7 +6,9 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Rust workspace (`crates/`): `cargo fmt --all -- --check`, `cargo clippy`, `cargo test`.
 - Python indexer (`ai/`, tests in `tests/`): `uv run --locked --group dev pytest`.
-  Use Python 3.11 (as CI does). Newer Pythons may lack wheels, e.g. onnxruntime.
+  Use Python 3.11 locally (as CI does); the Docker image runs 3.14. Python 3.15
+  is blocked until onnxruntime ships cp315 wheels (dependabot ignores it).
+  Check new Pythons with `uv sync --locked --no-dev --python 3.X --no-build`.
   Set `UV_PYTHON=3.11` (and a venv outside the repo) in every shell: a bare
   `uv run` creates `.venv` in the worktree with the newest Python.
 - Paseo pod without a C compiler: `rusqlite` (bundled SQLite) needs one. Use
@@ -55,6 +57,8 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Query-time refresh (`ai/freshness.py`) has a file budget and a time budget.
   Tests that check one budget must lift the other, or they fail on slow runners.
+- `delete_branch_on_merge` is off: after a stack's base PR merges, change
+  the next PR's base to `main` by hand (`gh pr edit N --base main`).
 - Every merge to `main` is released automatically: the `release-merge` job in
   `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
   security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.

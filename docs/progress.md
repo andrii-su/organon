@@ -64,7 +64,8 @@ Independent, each from `main`:
 - #280 ci: `timeout-minutes` on the CI jobs, so a hang fails in minutes
   instead of holding a runner for up to 6 hours (the #266 hang ran 67 min).
 
-Stacks (merge the base first; GitHub retargets the next PR to `main`):
+Stacks (merge the base first, then change the next PR's base to `main`:
+`delete_branch_on_merge` is off, so GitHub does not retarget it):
 
 - #255 refactor: related-test discovery into `organon-core`
   - #256 feat(mcp): `prepare_edit` (impact, uses, tests, commits in one call;
@@ -102,6 +103,30 @@ After the fixes, the updated bases were merged into every stacked branch
 CI (`ci.yml`) runs only on PRs to `main`, so stacked PRs show only the
 repo-policy checks until their base merges. Their Rust tests were run locally
 (`cargo test`, clippy, fmt); see each PR.
+
+### Merge queue (2026-12-18)
+
+#250, #249 and #280 are merged; #281 was closed as a duplicate of #249.
+Merge the rest in this order:
+
+1. On `main`: #263, #252, #253, #254, #262, #264, #266, #267, #271, #272,
+   #273, #274, #277 (base #274), #275, #276, #278, #279.
+2. Stack: #255, then #256 and #257.
+3. Sources stack: #258, #270, #259, #260, #269, #261, #265, #268.
+4. #251 (docs) last.
+
+Each PR was mergeable alone, but 13 conflicted with PRs earlier in the
+queue. Those earlier branches were merged into the later ones and the
+conflicts resolved, with tests rerun:
+
+- #254 ← #252; #262 ← #253; #267 ← #264; #273 ← #254;
+  #275 ← #253, #273, #277; #278 ← #254; #279 ← #275; #256 ← #254;
+- #270 ← #271; #260 ← #259; #269 ← #260; #261 ← #269; #265 ← #261;
+  #268 ← #265.
+
+Until the earlier PR is merged, a later PR's "Files changed" tab also
+shows the earlier PR's changes. Merging out of order merges those changes
+too.
 
 ### Next
 
