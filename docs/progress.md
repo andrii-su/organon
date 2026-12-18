@@ -316,7 +316,12 @@ live run after A–C merge.
   events with `source_revision` / `source_author`, `prepare_edit` adds
   `source` and warns that a sync replaces local edits. Touches `prepare.rs`
   like #292: whichever merges second gets a small merge from me.
-- Next, each from `main`: a token-file helper for OAuth sources (an access
-  token read from a file that an external refresher keeps current), then
-  Drive, Dropbox and OneDrive on it; WebDAV RFC 6578 deltas; an rclone
-  S3/WebDAV check in a weekly workflow (see the open question above).
+- #302: token files for OAuth sources (re-read on every request, once more
+  on a 401; raw token or rclone token JSON) and a Dropbox source on them
+  (cursor deltas, `DeleteTree` for deletes, downloads by `rev:`). Not run
+  against the real Dropbox API (no account here). After #301 merges, set
+  Dropbox `revision = rev` (left out to avoid a stack).
+- #303: weekly CI job syncing the S3 and WebDAV sources against `rclone
+  serve`, with a pinned, checksum-verified rclone.
+- Next: Drive and OneDrive on the token file (OneDrive's delta omits item
+  paths, so it needs a folder map between syncs); WebDAV RFC 6578 deltas.
