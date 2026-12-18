@@ -34,6 +34,9 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod bridge;
+use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
+
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
 const MAX_MCP_GRAPH_DEPTH: u8 = 5;
@@ -42,6 +45,15 @@ const FRESHNESS_TTL: Duration = Duration::from_secs(30);
 const FRESHNESS_EXAMPLES: usize = 10;
 /// Above this many files the request-path freshness walk gives up ("unknown").
 const FRESHNESS_MAX_FILES: usize = 20_000;
+/// Python bridge worker limits. A warm reply gets 3 minutes; the first start
+/// and first reply get 15, since they may sync the Python environment and
+/// download the embedding model. An idle worker exits after 10 minutes, so an
+/// idle MCP server does not hold the model in memory.
+const BRIDGE_WORKER_TIMEOUTS: WorkerTimeouts = WorkerTimeouts {
+    reply: Duration::from_secs(180),
+    cold: Duration::from_secs(900),
+    idle: Duration::from_secs(600),
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -369,6 +381,8 @@ pub struct McpService {
     config: OrgConfig,
     scope: Option<PathBuf>,
     freshness_cache: Arc<Mutex<Option<(Instant, IndexFreshness)>>>,
+    /// Long-lived Python bridge, started on the first Python call.
+    bridge_worker: Arc<Mutex<Option<BridgeWorker>>>,
 }
 
 #[derive(Clone)]
@@ -541,6 +555,7 @@ impl McpService {
             config,
             scope,
             freshness_cache: Arc::new(Mutex::new(None)),
+            bridge_worker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1591,22 +1606,75 @@ impl McpService {
         organon_core::config::organon_home().join("saved_queries.json")
     }
 
-    /// Invoke the Python AI layer via the argument-safe bridge. The request is
-    /// passed as JSON in ORGANON_BRIDGE_ARGS rather than interpolated into a
-    /// `python -c` snippet, so user-controlled strings never reach Python source.
-    ///
-    /// Runs through `uv run --project <organon-root>`, like the CLI, so the
-    /// bridge finds the `ai` package however the binary was installed.
+    fn bridge_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "ORGANON_VECTORS_DB".to_string(),
+                self.config.indexer.vectors_path.clone(),
+            ),
+            (
+                "ORGANON_EMBED_MODEL".to_string(),
+                self.config.indexer.embed_model.clone(),
+            ),
+        ]
+    }
+
+    /// Invoke the Python AI layer: through the session's long-lived bridge
+    /// worker when it is available, else a one-shot `python -m ai.bridge`.
     fn python_bridge(&self, args: &serde_json::Value) -> Result<String> {
         // Resolve the AI layer only from ORGANON_PYTHON_PROJECT or the binary's
         // own location, never from the workspace the server was started in.
         let root = python::trusted_python_project_root()?;
-        let invocation = bridge_invocation(&root);
+        // One worker serves one request at a time. A concurrent call does not
+        // queue behind it (a long request would stall every tool): it runs a
+        // one-shot bridge instead.
+        let mut guard = match self.bridge_worker.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!("bridge worker busy; using a one-shot bridge call");
+                return self.python_bridge_once(&root, args);
+            }
+        };
+        let worker = guard.get_or_insert_with(|| {
+            let invocations = std::iter::once(bridge_invocation(&root))
+                .chain(fallback_bridge_invocations(&root))
+                .map(|mut invocation| {
+                    invocation.args.push("--serve".to_string());
+                    invocation
+                })
+                .collect();
+            BridgeWorker::new(invocations, self.bridge_env(), BRIDGE_WORKER_TIMEOUTS)
+        });
+        let result = worker.request(args);
+        drop(guard);
+        match result {
+            Ok(output) => Ok(output),
+            Err(WorkerError::Remote(message)) => {
+                bail!("python error: {message}{}", remediation_hint(&message))
+            }
+            // Running the request again one-shot would hang the same way,
+            // with no time limit.
+            Err(err @ WorkerError::Timeout(_)) => bail!("{err}"),
+            Err(err @ WorkerError::Transport(_)) => {
+                debug!("{err}; using a one-shot bridge call");
+                self.python_bridge_once(&root, args)
+            }
+        }
+    }
+
+    /// One-shot bridge call. The request is passed as JSON in
+    /// ORGANON_BRIDGE_ARGS rather than interpolated into a `python -c`
+    /// snippet, so user-controlled strings never reach Python source.
+    ///
+    /// Runs through `uv run --project <organon-root>`, like the CLI, so the
+    /// bridge finds the `ai` package however the binary was installed.
+    fn python_bridge_once(&self, root: &Path, args: &serde_json::Value) -> Result<String> {
+        let invocation = bridge_invocation(root);
         debug!("python_bridge: {}", invocation.display());
         let run = |inv: &python::PythonInvocation| {
             let mut cmd = inv.command();
-            cmd.env("ORGANON_VECTORS_DB", &self.config.indexer.vectors_path)
-                .env("ORGANON_EMBED_MODEL", &self.config.indexer.embed_model)
+            cmd.envs(self.bridge_env())
                 .env("ORGANON_BRIDGE_ARGS", args.to_string());
             cmd.output()
         };
@@ -1618,7 +1686,7 @@ impl McpService {
             // `-m ai.bridge` always resolves to Organon's own package.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut started = None;
-                for fallback in fallback_bridge_invocations(&root) {
+                for fallback in fallback_bridge_invocations(root) {
                     match run(&fallback) {
                         Ok(out) => {
                             debug!("python_bridge: uv not found, used {}", fallback.display());
@@ -1647,14 +1715,22 @@ impl McpService {
         };
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let hint = if stderr.contains("No module named") {
-                format!("\n{}", python::python_remediation())
-            } else {
-                String::new()
-            };
-            bail!("python error (exit {}):\n{stderr}{hint}", out.status);
+            bail!(
+                "python error (exit {}):\n{stderr}{}",
+                out.status,
+                remediation_hint(&stderr)
+            );
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// Setup advice when Python failed for lack of a package.
+fn remediation_hint(message: &str) -> String {
+    if message.contains("No module named") {
+        format!("\n{}", python::python_remediation())
+    } else {
+        String::new()
     }
 }
 
