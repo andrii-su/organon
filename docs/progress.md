@@ -39,7 +39,11 @@ Independent, each from `main`:
   fts results came back in path order; now ranked by bm25.
 - #275 fix(index): FTS kept only the first 4,000 characters of each file
   (66 of 125 rows cut on this repo); now up to 256 KB, with a one-time
-  backfill that does not re-embed.
+  backfill that does not re-embed. Review fix: `query_files` scans at most
+  16 KB per file.
+- #276 fix(search): a scoped vector search filtered the global nearest rows
+  afterwards, so a small scope got fewer hits or none (5 of 10 for
+  `crates/organon-core` on this repo); now a LanceDB prefilter.
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -120,7 +124,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 26 PRs (#250–#275): 11 independent of each other, the rest in two stacks
+- 27 PRs (#250–#276): 11 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
@@ -135,7 +139,8 @@ repo-policy checks until their base merges. Their Rust tests were run locally
   - the Rust relation graph went from empty to useful: graph.rs dependents
     0 → 21 (#262).
 - Search quality: full-text search ranked nothing (#274) and saw only the
-  first 4,000 characters of each file (#275); both fixed.
+  first 4,000 characters of each file (#275); scoped vector search lost hits
+  outside the global nearest rows (#276). All three fixed.
 - Change sources: the trait and engine, plus git, WebDAV/Nextcloud and S3
   adapters, all tested against local fakes (no network, no keys). Drive,
   Dropbox and OneDrive are planned in [sources.md](sources.md).

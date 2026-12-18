@@ -128,6 +128,7 @@ Each row was measured on its PR's branch; see the PR for details.
 | `query_history_events`, 1 modified event (40-line edit) | 2 919 B | 539 B; `since` + cursor | #273 |
 | `search_files` fts ranking | every hit 1.0, path order | bm25 order | #274 |
 | FTS rows cut at 4 000 chars | 66 of 125 | 0 (256 KB per file) | #275 |
+| Vector search scoped to `crates/organon-core`, limit 10 | 5 hits | 10 hits | #276 |
 
 Indexing and watching:
 
