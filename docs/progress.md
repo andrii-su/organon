@@ -324,4 +324,15 @@ live run after A–C merge.
 - #303: weekly CI job syncing the S3 and WebDAV sources against `rclone
   serve`, with a pinned, checksum-verified rclone.
 - Next: Drive and OneDrive on the token file (OneDrive's delta omits item
-  paths, so it needs a folder map between syncs); WebDAV RFC 6578 deltas.
+  paths, so it needs a folder map between syncs).
+- **Question (WebDAV deltas):** RFC 6578 `sync-collection` looks unusable
+  for files. `rclone serve webdav` answers 405, and I found nothing saying
+  Nextcloud's `remote.php/dav/files` supports it; its docs only show
+  REPORT for filters such as favorites. The practical delta is to skip
+  collections whose ETag is unchanged (Nextcloud changes a folder's ETag
+  when anything below it changes). That needs the previous listing
+  (collection → ETag and children) between syncs, and today the adapter
+  keeps only a cursor string. Recommendation: store that listing as JSON in
+  the source's `state.db` (about 100 B per file), behind a new
+  `ChangeSource` state hook. Waiting for your OK before changing the
+  trait.
