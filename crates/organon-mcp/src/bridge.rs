@@ -14,7 +14,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::debug;
 use organon_core::python::PythonInvocation;
@@ -48,6 +48,10 @@ struct Running {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<std::io::Result<String>>,
+    /// Has replied to a request (so the model is loaded).
+    answered: bool,
+    /// Last request or reply; the worker exits when idle too long.
+    last_used: Instant,
 }
 
 impl Drop for Running {
@@ -55,13 +59,28 @@ impl Drop for Running {
         // The worker runs in its own process group: kill all of it, so a
         // Python child of `uv run` does not outlive a killed `uv`.
         #[cfg(unix)]
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", self.child.id())])
-            .stderr(Stdio::null())
-            .status();
+        if let Ok(pgid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: kill(2) has no memory effects; a negative pid names the
+            // process group the worker leads (spawned with process_group(0)).
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Time limits of a worker.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerTimeouts {
+    /// Longest wait for a reply from a warm worker.
+    pub reply: Duration,
+    /// Longest wait for the ready line and the first reply: they include
+    /// `uv` syncing the environment and the first model download.
+    pub cold: Duration,
+    /// The worker exits after this long without a request (`--idle-seconds`).
+    pub idle: Duration,
 }
 
 /// One Python bridge process reused across requests.
@@ -69,7 +88,7 @@ pub struct BridgeWorker {
     /// Candidates in order; the first that starts is kept.
     invocations: Vec<PythonInvocation>,
     env: Vec<(String, String)>,
-    timeout: Duration,
+    timeouts: WorkerTimeouts,
     running: Option<Running>,
     /// Set when a worker exited before its ready line: the Python layer
     /// does not support worker mode, so stop trying.
@@ -79,37 +98,40 @@ pub struct BridgeWorker {
 impl BridgeWorker {
     /// Each invocation must start `python -m ai.bridge --serve`; they are
     /// tried in order until one can be spawned (e.g. `uv` missing from
-    /// PATH). `env` is set on the worker process. `timeout` bounds startup
-    /// and each reply.
+    /// PATH). `--idle-seconds` is added from `timeouts.idle`. `env` is set
+    /// on the worker process.
     pub fn new(
         invocations: Vec<PythonInvocation>,
         env: Vec<(String, String)>,
-        timeout: Duration,
+        timeouts: WorkerTimeouts,
     ) -> Self {
+        let idle = format!("{:.3}", timeouts.idle.as_secs_f64());
+        let invocations = invocations
+            .into_iter()
+            .map(|mut invocation| {
+                invocation
+                    .args
+                    .extend(["--idle-seconds".to_string(), idle.clone()]);
+                invocation
+            })
+            .collect();
         Self {
             invocations,
             env,
-            timeout,
+            timeouts,
             running: None,
             disabled: false,
         }
     }
 
     /// Send one request and return the `ok` value as JSON text.
+    ///
+    /// A request is sent once: a worker that dies on it is not retried here
+    /// (the caller may fall back to a one-shot call).
     pub fn request(&mut self, args: &serde_json::Value) -> Result<String, WorkerError> {
-        let reused = self.ensure_running()?;
-        match self.exchange(args) {
-            // A reused worker can exit (idle timeout) between the liveness
-            // check and the write; a fresh one gets one more try.
-            Err(WorkerError::Transport(msg)) if reused => {
-                debug!("bridge worker lost ({msg}); starting a new one");
-                self.running = None;
-                self.ensure_running()?;
-                let retried = self.exchange(args);
-                self.finish(retried)
-            }
-            result => self.finish(result),
-        }
+        self.ensure_running()?;
+        let result = self.exchange(args);
+        self.finish(result)
     }
 
     /// Drop the process after a transport failure or timeout.
@@ -123,20 +145,24 @@ impl BridgeWorker {
         result
     }
 
-    /// Start a worker unless a live one exists. Returns whether an existing
-    /// worker was reused.
-    fn ensure_running(&mut self) -> Result<bool, WorkerError> {
+    /// Start a worker unless a live one exists that is not about to exit.
+    fn ensure_running(&mut self) -> Result<(), WorkerError> {
         if self.disabled {
             return Err(WorkerError::Transport("worker mode not supported".into()));
         }
+        // Replace a worker close to its idle exit, rather than race it: a
+        // request written just as it exits would be lost.
+        let idle = self.timeouts.idle;
+        let margin = (idle / 10).min(Duration::from_secs(30));
         if let Some(running) = self.running.as_mut() {
-            if matches!(running.child.try_wait(), Ok(None)) {
-                return Ok(true);
+            let alive = matches!(running.child.try_wait(), Ok(None));
+            if alive && running.last_used.elapsed() + margin < idle {
+                return Ok(());
             }
         }
         self.running = None;
         let running = self.spawn()?;
-        match running.lines.recv_timeout(self.timeout) {
+        match running.lines.recv_timeout(self.timeouts.cold) {
             Ok(Ok(line)) if is_ready(&line) => {}
             Ok(Ok(line)) => {
                 self.disabled = true;
@@ -146,8 +172,8 @@ impl BridgeWorker {
             }
             Err(RecvTimeoutError::Timeout) => {
                 return Err(WorkerError::Timeout(format!(
-                    "not ready within {}s",
-                    self.timeout.as_secs()
+                    "not ready within {}s (first start syncs the Python environment)",
+                    self.timeouts.cold.as_secs()
                 )))
             }
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
@@ -157,7 +183,7 @@ impl BridgeWorker {
             }
         }
         self.running = Some(running);
-        Ok(false)
+        Ok(())
     }
 
     fn spawn(&self) -> Result<Running, WorkerError> {
@@ -198,6 +224,8 @@ impl BridgeWorker {
                 child,
                 stdin,
                 lines,
+                answered: false,
+                last_used: Instant::now(),
             });
         }
         Err(WorkerError::Transport(last))
@@ -208,19 +236,28 @@ impl BridgeWorker {
         let transport = |e: &dyn std::fmt::Display| WorkerError::Transport(e.to_string());
         writeln!(running.stdin, "{args}").map_err(|e| transport(&e))?;
         running.stdin.flush().map_err(|e| transport(&e))?;
-        let line = match running.lines.recv_timeout(self.timeout) {
+        running.last_used = Instant::now();
+        // The first reply may wait for the embedding model to download.
+        let limit = if running.answered {
+            self.timeouts.reply
+        } else {
+            self.timeouts.cold
+        };
+        let line = match running.lines.recv_timeout(limit) {
             Ok(Ok(line)) => line,
             Ok(Err(e)) => return Err(transport(&e)),
             Err(RecvTimeoutError::Timeout) => {
                 return Err(WorkerError::Timeout(format!(
                     "no reply within {}s",
-                    self.timeout.as_secs()
+                    limit.as_secs()
                 )))
             }
             Err(RecvTimeoutError::Disconnected) => return Err(transport(&"worker exited")),
         };
         let mut reply: serde_json::Value = serde_json::from_str(&line)
             .map_err(|e| transport(&format!("invalid reply {line:?}: {e}")))?;
+        running.last_used = Instant::now();
+        running.answered = true;
         if let Some(ok) = reply.get_mut("ok") {
             return Ok(ok.take().to_string());
         }
@@ -255,8 +292,16 @@ mod tests {
         }
     }
 
+    fn timeouts(reply_ms: u64) -> WorkerTimeouts {
+        WorkerTimeouts {
+            reply: Duration::from_millis(reply_ms),
+            cold: Duration::from_millis(reply_ms),
+            idle: Duration::from_secs(600),
+        }
+    }
+
     fn worker(inv: PythonInvocation, timeout_ms: u64) -> BridgeWorker {
-        BridgeWorker::new(vec![inv], vec![], Duration::from_millis(timeout_ms))
+        BridgeWorker::new(vec![inv], vec![], timeouts(timeout_ms))
     }
 
     fn echo_count() -> String {
@@ -290,20 +335,52 @@ while read -r line; do n=$((n+1)); echo "{{\"ok\": {{\"n\": $n, \"pid\": $$}}}}"
     }
 
     #[test]
-    fn a_worker_lost_mid_request_is_retried_once_on_a_new_one() {
+    fn a_worker_near_its_idle_exit_is_replaced_before_use() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("started");
-        // The first instance answers once, then dies on the next request
-        // (the idle-exit race); later instances answer normally.
+        let mut w = BridgeWorker::new(
+            vec![script(dir.path(), &echo_count())],
+            vec![],
+            WorkerTimeouts {
+                idle: Duration::from_millis(300),
+                ..timeouts(5000)
+            },
+        );
+        let pid = |reply: String| {
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap()["pid"].clone()
+        };
+        let first = pid(w.request(&"{}".into()).unwrap());
+        assert_eq!(pid(w.request(&"{}".into()).unwrap()), first);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_ne!(pid(w.request(&"{}".into()).unwrap()), first);
+    }
+
+    #[test]
+    fn the_idle_limit_is_passed_to_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!(r#"{READY}; read -r line; echo "{{\"ok\": \"$*\"}}""#);
+        let mut w = worker(script(dir.path(), &body), 5000);
+        assert_eq!(
+            w.request(&"{}".into()).unwrap(),
+            "\"--idle-seconds 600.000\""
+        );
+    }
+
+    #[test]
+    fn a_worker_dying_on_a_request_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("count");
+        // Every instance counts the request, then dies on it.
         let body = format!(
-            r#"{READY}
-if [ -e '{m}' ]; then while read -r l; do echo '{{"ok": "fresh"}}'; done
-else touch '{m}'; read -r l; echo '{{"ok": "first"}}'; read -r l; exit 0; fi"#,
-            m = marker.display()
+            "{READY}; read -r line; echo x >> '{c}'; exit 1",
+            c = count.display()
         );
         let mut w = worker(script(dir.path(), &body), 5000);
-        assert_eq!(w.request(&"{}".into()).unwrap(), "\"first\"");
-        assert_eq!(w.request(&"{}".into()).unwrap(), "\"fresh\"");
+        assert!(matches!(
+            w.request(&"{}".into()),
+            Err(WorkerError::Transport(_))
+        ));
+        assert!(!w.disabled);
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
     }
 
     #[test]
@@ -364,18 +441,6 @@ else touch '{m}'; read -r l; sleep 30 & echo $! > '{p}'; wait; fi"#,
     }
 
     #[test]
-    fn a_crash_on_the_first_request_does_not_disable_the_worker() {
-        let dir = tempfile::tempdir().unwrap();
-        let body = format!("{READY}; read -r line; exit 1");
-        let mut w = worker(script(dir.path(), &body), 5000);
-        assert!(matches!(
-            w.request(&"{}".into()),
-            Err(WorkerError::Transport(_))
-        ));
-        assert!(!w.disabled);
-    }
-
-    #[test]
     fn a_missing_program_falls_through_to_the_next_invocation() {
         let dir = tempfile::tempdir().unwrap();
         let missing = PythonInvocation {
@@ -386,7 +451,7 @@ else touch '{m}'; read -r l; sleep 30 & echo $! > '{p}'; wait; fi"#,
         let mut w = BridgeWorker::new(
             vec![missing, script(dir.path(), &echo_count())],
             vec![],
-            Duration::from_secs(5),
+            timeouts(5000),
         );
         assert!(w.request(&"{}".into()).is_ok());
     }

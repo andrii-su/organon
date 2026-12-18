@@ -35,7 +35,7 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 pub mod bridge;
-use bridge::{BridgeWorker, WorkerError};
+use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
 
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
@@ -45,9 +45,15 @@ const FRESHNESS_TTL: Duration = Duration::from_secs(30);
 const FRESHNESS_EXAMPLES: usize = 10;
 /// Above this many files the request-path freshness walk gives up ("unknown").
 const FRESHNESS_MAX_FILES: usize = 20_000;
-/// Longest wait for one reply from the Python bridge worker. The first search
-/// of a session may load (or download) the embedding model.
-const BRIDGE_WORKER_TIMEOUT: Duration = Duration::from_secs(180);
+/// Python bridge worker limits. A warm reply gets 3 minutes; the first start
+/// and first reply get 15, since they may sync the Python environment and
+/// download the embedding model. An idle worker exits after 10 minutes, so an
+/// idle MCP server does not hold the model in memory.
+const BRIDGE_WORKER_TIMEOUTS: WorkerTimeouts = WorkerTimeouts {
+    reply: Duration::from_secs(180),
+    cold: Duration::from_secs(900),
+    idle: Duration::from_secs(600),
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -1638,7 +1644,7 @@ impl McpService {
                     invocation
                 })
                 .collect();
-            BridgeWorker::new(invocations, self.bridge_env(), BRIDGE_WORKER_TIMEOUT)
+            BridgeWorker::new(invocations, self.bridge_env(), BRIDGE_WORKER_TIMEOUTS)
         });
         let result = worker.request(args);
         drop(guard);
