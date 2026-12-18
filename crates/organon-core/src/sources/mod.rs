@@ -10,6 +10,7 @@ use std::fmt;
 use std::time::Duration;
 
 pub mod engine;
+pub mod git;
 mod state;
 
 pub use engine::{SyncEngine, SyncOptions, SyncReport};
