@@ -99,10 +99,15 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
         &self.name
     }
 
-    fn changes(&mut self, _cursor: Option<&str>) -> Result<ChangePage, SourceError> {
+    /// A full walk returns a snapshot. On Nextcloud/ownCloud (the root has an
+    /// `oc:fileid`) a collection ETag changes whenever anything below it
+    /// changes, so the cursor keeps the root ETag and an unchanged root ends
+    /// the sync after one request. Other servers are walked every time.
+    fn changes(&mut self, cursor: Option<&str>) -> Result<ChangePage, SourceError> {
         let mut changes = Vec::new();
         let mut queue = VecDeque::from([self.base_path.clone()]);
         let mut walked = 0usize;
+        let mut root_etag = None;
         while let Some(collection) = queue.pop_front() {
             walked += 1;
             if walked > MAX_COLLECTIONS {
@@ -110,12 +115,31 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                     "more than {MAX_COLLECTIONS} collections"
                 )));
             }
-            for entry in self.propfind(&collection)? {
-                let href_path = match entry.href.split_once("://") {
-                    Some((_, rest)) => rest.find('/').map(|i| rest[i..].to_string()),
-                    None => Some(entry.href.clone()),
+            let entries = self.propfind(&collection)?;
+            if walked == 1 {
+                root_etag = entries
+                    .iter()
+                    .find(|e| {
+                        e.file_id.is_some()
+                            && href_path(&e.href).is_some_and(|p| {
+                                p.trim_end_matches('/') == self.base_path.trim_end_matches('/')
+                            })
+                    })
+                    .and_then(|e| e.etag.clone())
+                    .map(|etag| format!("etag:{etag}"));
+                if root_etag.is_some() && root_etag.as_deref() == cursor {
+                    return Ok(ChangePage {
+                        changes,
+                        cursor: root_etag.unwrap_or_default(),
+                        has_more: false,
+                        snapshot: false,
+                    });
+                }
+            }
+            for entry in entries {
+                let Some(href_path) = href_path(&entry.href) else {
+                    continue;
                 };
-                let Some(href_path) = href_path else { continue };
                 let Some(rel) = self.relative(&href_path) else {
                     continue; // the collection itself, or outside the base
                 };
@@ -139,13 +163,16 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                 }));
             }
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let cursor = root_etag.unwrap_or_else(|| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("listing:{now}")
+        });
         Ok(ChangePage {
             changes,
-            cursor: format!("listing:{now}"),
+            cursor,
             has_more: false,
             snapshot: true,
         })
@@ -171,6 +198,14 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                 object.path
             ))),
         }
+    }
+}
+
+/// The path part of an `href`, which may be an absolute path or a full URL.
+fn href_path(href: &str) -> Option<String> {
+    match href.split_once("://") {
+        Some((_, rest)) => rest.find('/').map(|i| rest[i..].to_string()),
+        None => Some(href.to_string()),
     }
 }
 

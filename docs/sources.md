@@ -78,6 +78,7 @@ url = "https://cloud.example.com/remote.php/dav/files/me/notes/"
 user = "me"
 password_env = "ORGANON_NOTES_PASSWORD"   # app password, read from the environment
 # mirror = "/abs/path"       # default ~/.organon/sources/<name>/files
+sync_interval_secs = 300     # optional (at least 60): `organon watch` keeps it in sync
 
 [[sources]]
 name = "reports"
@@ -107,6 +108,12 @@ Objects larger than 100 MiB are skipped. Credential and rate-limit errors
 stop the sync, as does any error in a delta (git), whose cursor must not move
 past a change that was not applied.
 
+With `sync_interval_secs`, `organon watch` syncs the source itself: once
+before its initial scan, then every interval. It only syncs sources whose
+mirror is inside a directory it watches (others are listed and skipped), so
+each sync is indexed and one watcher owns each source. A failed sync is logged
+and retried on the next tick.
+
 ## Providers
 
 | Source | Change feed | Cursor | Version | Identity | Status |
@@ -135,7 +142,10 @@ Notes per provider, from their docs:
   servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
   `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
   across renames). Collection ETags change when anything below changes, so an
-  unchanged collection ETag lets the walk skip that subtree. RFC 6578
+  unchanged collection ETag lets the walk skip that subtree. `WebDavSource`
+  keeps the root ETag in its cursor on servers that report `oc:fileid`
+  (Nextcloud, ownCloud): an unchanged root ends the sync after one request;
+  other servers are walked every time. RFC 6578
   `sync-collection` gives real deltas where the server supports it; it
   reports removed members as 404 and truncation as 507.
   ([RFC 6578](https://www.rfc-editor.org/rfc/rfc6578.html),
@@ -189,9 +199,10 @@ Notes per provider, from their docs:
 1. Engine, trait and state (this change).
 2. Git adapter: mirror a branch or remote without checking it out (done).
 3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server (done).
-   Next: skip subtrees whose collection ETag is unchanged; RFC 6578 deltas.
-4. `[[sources]]` config and `organon source sync <name>` (done). Next:
-   `organon watch` syncs configured sources on an interval.
+   An unchanged Nextcloud root ends a sync after one request (done). Next:
+   skip unchanged subtrees (needs the previous listing); RFC 6578 deltas.
+4. `[[sources]]` config and `organon source sync <name>` (done);
+   `organon watch` syncs sources with `sync_interval_secs` (done).
 5. Change history from sources: record the remote author and commit/revision
    with each event, so `prepare_edit` can say who changed a synced file.
 6. S3-compatible adapter (done). Drive, Dropbox and OneDrive adapters behind
