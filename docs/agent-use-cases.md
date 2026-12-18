@@ -111,3 +111,27 @@ Findings:
    `plan`, but MCP clients cannot reach them.
 
 Follow-up PRs report their numbers against this table.
+
+### After the first round of PRs (same repo and setup)
+
+Each row was measured on its PR's branch; see the PR for details.
+
+| Call | Before | After | PR |
+|---|---|---|---|
+| `search_files` hybrid | 6 508 ms | 801 ms (≈100 ms warm on a compacted index) | #252, #253 |
+| `build_context` query | 4 020 ms, 11 994 B | 1 279 ms (#252); 8 409 B (#264) | #252, #264 |
+| `build_context` seed path | 13 801 B | 9 196 B | #264 |
+| `get_file_content` graph.rs | 74 ms, 33 468 B, silent cut at 32k chars | 5 ms, 21 125 B with `next_start_line`; a 60-line range 1 896 B | #254 |
+| U2–U5 before an edit | 3–4 calls, 1 714–2 002 B | 1 `prepare_edit` call, 666–712 B | #256 |
+| `get_impact` graph.rs dependents | 0 (vs 21 by `grep`) | 21 | #262 |
+| `get_impact` hub file, depth 5 | unbounded | 50 per page, `has_more` | #267 |
+
+Indexing and watching:
+
+| Measure | Before | After | PR |
+|---|---|---|---|
+| Full index, 125 files | 267.5 s | 181.3 s | #253 |
+| No-op `organon index` | 1.07 s | 0.35 s | #253 |
+| Vector query on the index | 517 ms | 24 ms | #253 (compaction) |
+| `organon watch` warm start, 10.5k files | 20.3 s | 0.93 s | #266 |
+| WebDAV sync with nothing changed (4 collections) | 4 PROPFIND | 1 PROPFIND | #269 |
