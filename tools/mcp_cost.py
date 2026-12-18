@@ -3,8 +3,9 @@
 Usage:
     python3 tools/mcp_cost.py <organon-binary> <scope> <calls.json> [--repeat N]
 
-`calls.json` (example: tools/mcp_cost_calls.json) is a list of {"name": str, "arguments": dict}. Paths in arguments
-may use the placeholder "{scope}". One MCP stdio session serves all calls, as
+`calls.json` (example: tools/mcp_cost_calls.json) is a list of
+{"name": str, "arguments": dict}. Paths in arguments may use the placeholder
+"{scope}". One MCP stdio session serves all calls, as
 in a real agent session. The first round warms caches and is not reported.
 
 Output (JSON on stdout), one row per call:
