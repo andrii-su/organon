@@ -1,0 +1,38 @@
+{
+ "repo": "organon",
+ "source": "this repository (the checked-out commit)",
+ "tasks": [
+  {"id": "U1", "question": "Which file maps bm25 ranks to relevance?",
+   "organon": [{"name": "search_files", "arguments": {"query": "bm25 relevance", "mode": "fts", "limit": 10}}],
+   "match": "item_paths",
+   "baseline": ["grep -rln 'bm25' crates ai --include=*.rs --include=*.py"],
+   "expect": ["crates/organon-core/src/graph.rs"],
+   "max_tokens": 400, "max_ms": 1500,
+   "xfail": "full-text search ANDs the words (fixed by #284)"},
+  {"id": "U2", "question": "What breaks if I change ai/freshness.py?",
+   "organon": [{"name": "get_impact", "arguments": {"path": "ai/freshness.py", "limit": 10}}],
+   "baseline": ["grep -rn 'freshness' ai tests --include=*.py"],
+   "expect": ["ai/indexer.py", "ai/bridge.py", "tests/test_freshness.py"],
+   "max_tokens": 450, "max_ms": 1500},
+  {"id": "U2-U5", "question": "Brief before editing ai/freshness.py: dependents, tests, recent commits, lifecycle",
+   "organon": [{"name": "prepare_edit", "arguments": {"path": "ai/freshness.py"}}],
+   "baseline": [
+     "grep -rln 'freshness' ai tests crates --include=*.py --include=*.rs",
+     "ls tests",
+     "git log -3 --format='%h %an %ad %s' --date=short -- ai/freshness.py"],
+   "expect": ["ai/indexer.py", "tests/test_freshness.py"],
+   "max_tokens": 450, "max_ms": 2500},
+  {"id": "U7", "question": "Starting pack for: query-time refresh budget",
+   "organon": [{"name": "build_context", "arguments": {"query": "query-time refresh budget", "mode": "fts", "budget_chars": 3000}}],
+   "match": "item_paths",
+   "baseline": ["grep -rn -i 'budget' ai --include=*.py"],
+   "expect": ["ai/freshness.py"],
+   "max_tokens": 1200, "max_ms": 2500,
+   "xfail": "a hyphen in the query is FTS5 syntax: 'no such column' (fixed by #284)"},
+  {"id": "U8", "question": "What changed since I last looked?",
+   "organon": [{"name": "query_history_events", "arguments": {"since": 0, "limit": 20}}],
+   "baseline": ["git status --short", "git log -5 --name-only --format='%h %s'"],
+   "expect": ["created"],
+   "max_tokens": 1500, "max_ms": 1500}
+ ]
+}

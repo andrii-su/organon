@@ -143,3 +143,53 @@ Indexing and watching:
 | `organon watch` warm start, 10.5k files | 20.3 s | 0.93 s | #266 |
 | Cold full scan, 10.5k files (debug) | ~35 s | ~13.9 s | #272 |
 | WebDAV sync with nothing changed (4 collections) | 4 PROPFIND | 1 PROPFIND | #269 |
+
+## Benchmark: organon vs grep
+
+`tools/agent_bench.py` answers U1–U8 on two repositories, once with
+organon's MCP tools and once with the shell commands an agent without
+organon would run (`grep`, `ls`, `sed`, `git log`), and reports what each
+side costs and finds:
+
+```bash
+ORGANON_HOME=/tmp/bench-home uv run --locked --group dev python tools/agent_bench.py \
+  target/debug/organon . bench/tasks/organon.json --index
+```
+
+With `CARGO_TARGET_DIR` outside the repository, also set
+`ORGANON_PYTHON_PROJECT=<repo>` so `--index` finds the Python layer.
+
+- Tasks: `bench/tasks/organon.json` (this repository) and
+  `bench/tasks/itsdangerous.json` (pallets/itsdangerous at a pinned commit,
+  a small library with real imports and git history). Each task lists the
+  organon calls, the baseline commands, the strings a correct answer
+  contains (`expect`, used for recall), and thresholds (`max_tokens`,
+  `max_ms`) for the organon side.
+- Search tasks use `mode: fts`, so results do not depend on the embedding
+  model, and `match: item_paths`, so only returned paths count as hits (the
+  repository's own docs and task files quote the expected paths).
+- A known bug is marked `xfail` with the PR that fixes it: it is reported but
+  does not fail the run, and the run fails once it passes, so the marker is
+  removed with the fix.
+- CI: `.github/workflows/agent-bench.yml` runs both suites on PRs that touch
+  `ai/`, `crates/` or the benchmark, and weekly; the tables go to the job
+  summary. The thresholds are regression limits (about 1.5× the measured
+  values for tokens, generous for time on shared runners), not claims that
+  organon beats `grep` on every task.
+
+First run (debug build, pod, warm session; organon / baseline):
+
+| Repo | Task | organon tokens, ms, recall | baseline calls, tokens, recall |
+|---|---|---|---|
+| itsdangerous | U2 impact of `signer.py` | 207, 7 ms, 1.00 | 1, 1 617, 0.67 (misses `url_safe.py`, a transitive importer) |
+| itsdangerous | U2–U5 pre-edit brief | 186, 18 ms, 1.00 (1 call) | 3, 118, 1.00 |
+| itsdangerous | U7 starting pack | 927, 12 ms, 1.00 | 1, 97, 1.00 |
+| organon | U2–U5 pre-edit brief for `ai/freshness.py` | 183, 22 ms, 1.00 | 3, 209, 1.00 |
+| organon | U1 natural-language search | 0 hits (xfail, #284) | 1, 15, 1.00 |
+| organon | U7 query with a hyphen | FTS5 error (xfail, #284) | 1, 144, 1.00 |
+
+What it shows: organon wins where the answer needs the graph (transitive
+dependents, tests and commits in one call); `grep` is cheaper for a single
+keyword lookup. U8 has no `grep` equivalent: `git status` on a clean
+checkout shows nothing. `build_context` returns ~3.7 KB for a 3 000-char
+budget: the budget covers snippets, not the JSON around them.
