@@ -122,10 +122,15 @@ path would make that every file, so the sync holds the deletes back when:
 
 Everything else in the sync is applied. The held deletes are logged, shown by
 `organon source sync` and `organon source status` (`held_deletes` and
-`held_reason` in `--json`), and checked again on every sync. When the deletes
-are real, apply them once with `organon source sync <name>
---allow-mass-delete`. WebDAV hrefs are compared with the configured `url`
-after percent-decoding, so `%C3%A9` and `%c3%a9` (or `é`) are the same path.
+`held_reason` in `--json`). Such a sync keeps its old cursor, so the next one
+lists everything again and holds them again. When the deletes are real, apply
+them once with `organon source sync <name> --allow-mass-delete`.
+`organon source status` also shows a sync that failed, setup errors such as a
+missing secret included.
+
+WebDAV hrefs are compared with the configured `url` after percent-decoding and
+Unicode NFC, so `%C3%A9`, `%c3%a9`, `é` and `e` plus a combining accent are the
+same path; file names keep the server's spelling.
 
 With `sync_interval_secs`, `organon watch` syncs the source itself: once
 before its initial scan, then every interval. It only syncs sources whose

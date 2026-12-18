@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context};
 
 use super::http::{HttpRequest, HttpTransport};
 use super::{Change, ChangePage, ChangeSource, RemoteObject, SourceError};
@@ -29,9 +29,12 @@ pub struct WebDavSource<T: HttpTransport> {
     origin: String,
     /// Percent-encoded path of the collection, ending in `/`.
     base_path: String,
-    /// `base_path` decoded: hrefs are compared decoded, since servers and
-    /// proxies encode paths differently (`%c3%a9` vs `%C3%A9`, `~` vs `%7E`).
-    base_decoded: String,
+    /// `base_path` as [`normal_path`] compares it: servers and proxies
+    /// encode paths differently (`%c3%a9` vs `%C3%A9` vs `é`, NFC vs NFD).
+    base_normal: String,
+    /// Number of `/` in `base_path`: a decoded href keeps the server's
+    /// spelling of the name after that many segments.
+    base_segments: usize,
     transport: T,
 }
 
@@ -53,12 +56,15 @@ impl<T: HttpTransport> WebDavSource<T> {
         if !base_path.ends_with('/') {
             base_path.push('/');
         }
-        let base_decoded = percent_decode(&base_path).unwrap_or_else(|| base_path.clone());
+        let base_normal = normal_path(&base_path)
+            .with_context(|| format!("WebDAV url has an invalid %-escape: {base_url}"))?;
+        let base_segments = base_path.matches('/').count();
         Ok(Self {
             name: name.to_string(),
             origin: format!("{scheme}://{host}"),
             base_path,
-            base_decoded,
+            base_normal,
+            base_segments,
             transport,
         })
     }
@@ -93,12 +99,23 @@ impl<T: HttpTransport> WebDavSource<T> {
             Some((_, rest)) => &rest[rest.find('/')?..],
             None => href,
         };
+        let normal = normal_path(path)?;
+        if !normal.starts_with(&self.base_normal) {
+            return None; // outside the base, or the collection without its `/`
+        }
+        // Strip the base by segments, so names keep the server's spelling.
         let decoded = percent_decode(path)?;
         let rel = decoded
-            .strip_prefix(&self.base_decoded)
-            .or_else(|| (decoded == self.base_decoded.trim_end_matches('/')).then_some(""))?;
+            .splitn(self.base_segments + 1, '/')
+            .nth(self.base_segments)?;
         let rel = rel.trim_end_matches('/');
         (!rel.is_empty()).then(|| rel.to_string())
+    }
+
+    /// True when `href_path` names the base collection itself.
+    fn is_base(&self, href_path: &str) -> bool {
+        normal_path(href_path)
+            .is_some_and(|p| p.trim_end_matches('/') == self.base_normal.trim_end_matches('/'))
     }
 }
 
@@ -128,13 +145,7 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                 root_etag = entries
                     .iter()
                     .find(|e| {
-                        e.file_id.is_some()
-                            && href_path(&e.href)
-                                .and_then(|p| percent_decode(&p))
-                                .is_some_and(|p| {
-                                    p.trim_end_matches('/')
-                                        == self.base_decoded.trim_end_matches('/')
-                                })
+                        e.file_id.is_some() && href_path(&e.href).is_some_and(|p| self.is_base(&p))
                     })
                     .and_then(|e| e.etag.clone())
                     .map(|etag| format!("etag:{etag}"));
@@ -159,7 +170,9 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                     if !next.ends_with('/') {
                         next.push('/');
                     }
-                    if next != collection {
+                    // A server may spell a collection's own href differently
+                    // from its parent's listing: compare them normalized.
+                    if normal_path(&next) != normal_path(&collection) {
                         queue.push_back(next);
                     }
                     continue;
@@ -341,6 +354,14 @@ pub(super) fn decode_entities(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// An href path decoded and in Unicode NFC, for comparing paths that
+/// servers, proxies and the config spell differently. `None` for an invalid
+/// %-escape.
+fn normal_path(path: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+    Some(percent_decode(path)?.nfc().collect())
 }
 
 fn percent_decode(s: &str) -> Option<String> {

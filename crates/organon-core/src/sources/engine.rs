@@ -132,9 +132,15 @@ impl SyncEngine {
         opts: &SyncOptions,
     ) -> Result<SyncReport> {
         let outcome = self.sync_inner(source, opts);
-        // `organon source status` shows this; failing to record it must not
-        // turn a finished sync into an error.
-        let recorded = match &outcome {
+        self.record(source.name(), &outcome);
+        outcome
+    }
+
+    /// Record how a sync ended, for [`SyncEngine::status`]; also for errors
+    /// before [`SyncEngine::sync`] could run (a missing secret). Failing to
+    /// record is logged: it must not turn a finished sync into an error.
+    pub fn record(&self, name: &str, outcome: &Result<SyncReport>) {
+        let recorded = match outcome {
             Ok(report) => serde_json::to_string(report)
                 .map_err(anyhow::Error::from)
                 .and_then(|json| self.state.set_last_sync(unix_now(), Some(&json), None)),
@@ -143,12 +149,8 @@ impl SyncEngine {
                 .set_last_sync(unix_now(), None, Some(&format!("{e:#}"))),
         };
         if let Err(e) = recorded {
-            warn!(
-                "source {}: recording the sync outcome: {e:#}",
-                source.name()
-            );
+            warn!("source {name}: recording the sync outcome: {e:#}");
         }
-        outcome
     }
 
     /// How the last sync of the state at `state_db` ended, without creating
@@ -262,7 +264,10 @@ impl SyncEngine {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(cursor) = cursor {
+        // With deletes held, keep the old cursor: the next sync must list
+        // everything again (a WebDAV root ETag cursor would skip the listing),
+        // so it holds them again or applies them with --allow-mass-delete.
+        if let Some(cursor) = cursor.filter(|_| report.held_reason.is_none()) {
             self.state.set_cursor(&cursor, unix_now())?;
         }
         info!(
@@ -486,16 +491,16 @@ fn mass_delete_reason(
              URL, prefix or folder, or sync with --allow-mass-delete if it was emptied"
         ));
     }
-    let percent = gone * 100 / tracked.max(1);
-    (tracked >= MASS_DELETE_MIN_TRACKED && percent > usize::from(opts.max_delete_percent)).then(
-        || {
-            format!(
-                "the listing would delete {gone} of {tracked} mirrored objects ({percent}%, \
-                 limit {}%); sync with --allow-mass-delete if that is intended",
-                opts.max_delete_percent
-            )
-        },
-    )
+    // Compared without dividing, so 101 of 200 is over a 50% limit.
+    let over = gone.saturating_mul(100) > tracked.saturating_mul(opts.max_delete_percent.into());
+    (tracked >= MASS_DELETE_MIN_TRACKED && over).then(|| {
+        format!(
+            "the listing would delete {gone} of {tracked} mirrored objects ({}%, \
+             limit {}%); sync with --allow-mass-delete if that is intended",
+            gone * 100 / tracked,
+            opts.max_delete_percent
+        )
+    })
 }
 
 /// Outcome of applying one change.
@@ -827,6 +832,56 @@ mod tests {
         assert_eq!((st.tracked, st.error), (3, None));
         assert_eq!(st.report.as_ref(), Some(&report));
         assert_eq!(st.report.unwrap().held_deletes, 3);
+    }
+
+    #[test]
+    fn held_deletes_keep_the_old_cursor() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let keys: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
+        snapshot_of(&mut src, &keys, "c1");
+        fx.sync(&mut src);
+        src.page(vec![], "c2", false, true);
+        assert_eq!(fx.sync(&mut src).held_deletes, 3);
+        // The next sync starts from c1 again, so it lists everything (a
+        // WebDAV root ETag "c2" would have skipped the listing).
+        src.page(vec![], "c2", false, true);
+        let opts = SyncOptions {
+            allow_mass_delete: true,
+            ..fx.opts()
+        };
+        let r = fx.engine.sync(&mut src, &opts).unwrap();
+        assert_eq!(src.cursors_asked.last(), Some(&Some("c1".to_string())));
+        assert_eq!((r.deleted, r.held_deletes), (3, 0), "{r:?}");
+    }
+
+    #[test]
+    fn the_delete_limit_does_not_round_down() {
+        let opts = SyncOptions::default();
+        assert!(
+            mass_delete_reason(101, 200, 99, &opts).is_some(),
+            "50.5% > 50%"
+        );
+        assert!(mass_delete_reason(100, 200, 100, &opts).is_none());
+        let none = SyncOptions {
+            max_delete_percent: 0,
+            ..SyncOptions::default()
+        };
+        assert!(mass_delete_reason(1, 150, 149, &none).is_some());
+        assert!(mass_delete_reason(1, 5, 4, &none).is_none(), "small mirror");
+    }
+
+    #[test]
+    fn status_records_a_failed_sync() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        src.pages.push_back(Err(SourceError::Auth("denied".into())));
+        assert!(fx.engine.sync(&mut src, &fx.opts()).is_err());
+        let st = SyncEngine::status(&fx.dir.path().join("state.db"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.report, None);
+        assert!(st.error.unwrap().contains("denied"));
     }
 
     #[test]

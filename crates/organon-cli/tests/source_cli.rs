@@ -82,8 +82,10 @@ fn syncs_a_configured_git_source_into_its_mirror() {
     let status = String::from_utf8_lossy(&out.stdout);
     assert!(status.contains("up: last sync"), "{status}");
     assert!(status.contains("1 file(s) mirrored"), "{status}");
-    // Its secret check fails before the state is opened: never synced.
-    assert!(status.contains("notes: never synced"), "{status}");
+    assert!(
+        status.contains("notes: last sync failed") && status.contains("NOTES_TOKEN"),
+        "{status}"
+    );
     let out = organon(&home, &["source", "status", "up", "--json"]);
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rows[0]["last_sync"]["tracked"], 1);

@@ -333,6 +333,7 @@ fn hrefs_match_the_base_whatever_their_percent_encoding() {
         "/dav/caf%C3%A9/notes/a%20b.md",
         "https://cloud.example.com/dav/caf\u{e9}/notes/a%20b.md",
         "/dav/caf%c3%a9/notes/a b.md",
+        "/dav/cafe%CC%81/notes/a%20b.md", // NFD: e + combining acute
     ] {
         assert_eq!(
             source.relative(href).as_deref(),

@@ -210,9 +210,16 @@ fn run_one(
     env: &dyn Fn(&str) -> Option<String>,
     allow_mass_delete: bool,
 ) -> Result<SyncReport> {
-    let mut source = cfg.open(env)?;
+    cfg.validate()?;
     let mut engine = SyncEngine::open(&cfg.mirror_dir(), &cfg.state_db())?;
-    engine.sync(source.as_mut(), &cfg.sync_options(allow_mass_delete))
+    match cfg.open(env) {
+        Ok(mut source) => engine.sync(source.as_mut(), &cfg.sync_options(allow_mass_delete)),
+        Err(e) => {
+            let failed = Err(e);
+            engine.record(&cfg.name, &failed);
+            failed
+        }
+    }
 }
 
 /// Explain held-back deletes and how to apply them.
