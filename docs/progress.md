@@ -2,6 +2,76 @@
 
 Running log for multi-session work. Read this and `git log` first when resuming.
 
+## Current status (read first; updated 2026-12-18)
+
+### Rules (owner)
+
+- At most 5 of my open PRs in this repo at a time (Dependabot's don't count).
+  At the cap: open no new PRs. Keep the open ones mergeable (merge fresh
+  `origin/main` in, resolve conflicts, fix red CI, address review findings;
+  force pushes are blocked, so no rebases) and keep "Merge next" below
+  current. New work stays on local branches until a slot frees.
+- A PR steward merges safe green PRs hourly, so `main` keeps moving. Refresh
+  a PR only when it has a real conflict or is next to merge, not to keep up.
+- Goal: organon should beat plain grep for agents. When A–C are merged,
+  re-run the fair benchmark (organon vs grep, same facts, same agent model)
+  and report correctness, tokens, turns and cost.
+
+### Status: owner's 9-item review list and live-agent asks A–F
+
+| Item | What | State |
+|---|---|---|
+| 1 | Mass delete from an empty or partial listing; WebDAV hrefs compared raw | Merged (#304) |
+| 2 | Bench: U1/U7 xfails; regressions hidden as "known" | Merged (#296) |
+| 3 | #292 elsewhere: macOS paths, budget, parallel checks, docs | Open PR #292 (fixes in, mergeable) |
+| 4 | #294 rebase, saved queries, CHANGELOG | Merged (#294) |
+| 5 | #287 rebase, release label after merge | Merged (#287) |
+| 6 | #285 follow-ups: http auth, curl `-q`, lock, size cap, temp dir, case clashes | Merged (#305, #306) |
+| 7 | `is_likely_test_path` too broad | Open PR #307 |
+| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | Open PR #308 (also fixes the red bench on `main`, below) |
+| 9 | Bench fairness: grep baselines had the answers | Merged (#309); follow-up in #308 |
+| A | `search_files` returns matching lines | Open PR #298 |
+| B | `find_symbol` | Merged (#299) |
+| C | `get_file_content symbol`, 6k default cap | Merged (#299) |
+| D | Small `explain` | Merged (#294); new gap found, see "Not started" |
+| E | Bench updates | Merged (#296, #309) |
+| F | README: when organon, when grep | Merged (#297) |
+
+### Merge next (lowest risk, fewest dependants first)
+
+1. #308: two additive `warnings` fields plus a bench fix; it makes the red
+   "Organon vs grep" check on `main` green again, which unblocks every PR.
+2. #307: path heuristic in one function with a unit test; nothing depends on
+   it. Needs one merge of `main` after #308 to rerun its bench check.
+3. #298 (ask A): matching lines in `search_files`, off with `paths_only`;
+   the benchmark re-run waits on it.
+4. #292: `prepare_edit` gains an `elsewhere` section; read-only git calls
+   with a time budget, no other PR depends on it.
+5. #303: a new weekly CI workflow (rclone S3/WebDAV); touches no product
+   code.
+
+### Not started (next, one PR at a time within the cap)
+
+- Hybrid ranking misses large files: for "impact risk level",
+  `crates/organon-mcp/src/lib.rs` (4,000+ lines) is outside the hybrid top 10
+  while fts ranks it 7th (bench task D, `xfail` on recall in #308).
+- Relative paths in MCP answers: absolute paths cost ~1,000 characters per
+  answer in a deep checkout (found while fixing D's char count).
+- Agents skip organon because Claude Code defers MCP tools behind
+  ToolSearch; a "use organon for X" line in project CLAUDE.md or a skill,
+  then a live run.
+- Fair live-agent benchmark re-run once #298 merges (B and C are in).
+- Sources: Drive and OneDrive adapters; WebDAV deltas wait for the owner's
+  answer (Open questions).
+
+### Why `main`'s bench check is red (fixed in #308)
+
+#309 gave task D real expectations: the two files that compute risk levels.
+Hybrid search misses one of them, which is a real gap, so D is now `xfail`
+on recall. Its char limit also passed in CI (3,440) but failed in a
+worktree (4,479): organon's absolute paths made the count depend on the
+checkout path, so characters are now counted with the root written as `.`.
+
 ## Night of 2026-12-18: agent use cases, performance, change sources
 
 Goal: make Organon a better semantic filesystem layer for agents. Use cases and

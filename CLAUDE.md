@@ -19,6 +19,8 @@ Notes for agents working on this repo. Keep them short and current.
   --tests -j2` takes about 8 minutes. Also set `CARGO_INCREMENTAL=0` and
   `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`: with debuginfo the target dir fills the
   10 GB volume and the linker aborts (leaving core dumps in the worktree).
+- At most 5 open PRs of mine at a time; rules and "Merge next" list at the
+  top of `docs/progress.md`.
 - No stacked PRs: every PR starts from fresh `main`. A change that needs an
   unmerged PR waits for it or joins it in one PR. (Stacks went wrong here:
   PRs merged into a base branch after the base had merged never reached
