@@ -1,6 +1,6 @@
 # Multi-agent: who else is changing this file?
 
-Status: design (2026-12-18). Code follows in a separate PR.
+Status: design (2026-12-18); implemented in #292.
 
 Several agents often work on one repository at once, each in its own git
 worktree (Paseo: `~/.paseo/worktrees/<id>/<name>`, all sharing the main
@@ -35,19 +35,23 @@ A new `prepare_edit` section, omitted when empty:
 
 ```json
 "elsewhere": [
-  {"branch": "feat/search-cache", "worktree": "../4f2a/feat-search-cache",
-   "state": "uncommitted", "changed": "4 min ago"},
-  {"branch": "origin/fix/fts-any-term", "state": "unmerged",
-   "commits": 2, "last": {"hash": "bce56ed", "author": "…", "date": "2026-12-18",
-   "subject": "fix(search): filter FTS hits by scope before the limit"}}
+  {"branch": "feat/search-cache",
+   "worktree": "/home/paseo/.paseo/worktrees/4f2a/feat-search-cache",
+   "uncommitted": "modified", "minutes_ago": 4},
+  {"branch": "fix/fts-any-term", "commits": 2,
+   "last": {"hash": "bce56ed", "author": "…", "date": "2026-12-18",
+            "subject": "fix(search): filter FTS hits by scope before the limit"}}
 ],
-"warnings": ["also changed on 2 other branches (uncommitted in 1 worktree): merging will likely conflict"]
+"warnings": ["also changed on 2 other branches, uncommitted in 1 worktree(s): merging both will likely conflict; see `elsewhere`"]
 ```
 
 - One entry per branch. A local branch and its remote (`feat/x`,
   `origin/feat/x`) are one entry, shown under the local name.
-- `uncommitted` beats `unmerged` for the same branch, and both are listed
-  with the worktree path when the branch is checked out somewhere.
+- A branch can have both: uncommitted changes in its worktree and commits
+  not in ours. Uncommitted ones are listed first, then by newest commit.
+- A branch whose copy of the file is the same blob as ours is left out: it
+  cannot conflict on this file. This drops branches merged by squash, whose
+  commits are never in `HEAD` (one `git cat-file --batch-check` call).
 - Our own worktree and branch (`HEAD`) are never listed.
 - Sorted by recency, capped by the request's `limit`.
 
