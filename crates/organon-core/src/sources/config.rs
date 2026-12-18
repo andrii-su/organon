@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use super::engine::{SyncOptions, DEFAULT_MAX_DELETE_PERCENT};
 use super::git::GitSource;
 use super::http::{is_loopback_url, CurlTransport};
 use super::s3::S3Source;
@@ -51,6 +52,12 @@ pub struct SourceConfig {
     /// directory containing the mirror. Unset: sync only on `organon source sync`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_interval_secs: Option<u64>,
+    /// A full listing may delete at most this percent of the mirrored files
+    /// (default [`DEFAULT_MAX_DELETE_PERCENT`]); larger deletes, and any
+    /// listing with no objects, are held back until `organon source sync
+    /// --allow-mass-delete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_delete_percent: Option<u8>,
 }
 
 /// Shortest allowed `sync_interval_secs`, to stay within provider rate limits.
@@ -151,7 +158,21 @@ impl SourceConfig {
                 );
             }
         }
+        if self.max_delete_percent.is_some_and(|p| p > 100) {
+            bail!("source {}: max_delete_percent must be 0-100", self.name);
+        }
         Ok(())
+    }
+
+    /// Sync options for this source; `allow_mass_delete` lifts the guard.
+    pub fn sync_options(&self, allow_mass_delete: bool) -> SyncOptions {
+        SyncOptions {
+            max_delete_percent: self
+                .max_delete_percent
+                .unwrap_or(DEFAULT_MAX_DELETE_PERCENT),
+            allow_mass_delete,
+            ..SyncOptions::default()
+        }
     }
 
     fn home(&self) -> PathBuf {
@@ -257,6 +278,7 @@ user = "me"
 password_env = "NOTES_TOKEN"
 mirror = "/data/notes"
 sync_interval_secs = 300
+max_delete_percent = 20
 "#;
 
     #[test]
@@ -302,6 +324,19 @@ sync_interval_secs = 300
         assert_eq!(doc.sources[1].mirror_dir(), PathBuf::from("/data/notes"));
         assert_eq!(doc.sources[0].sync_interval_secs, None);
         assert_eq!(doc.sources[1].sync_interval_secs, Some(300));
+    }
+
+    #[test]
+    fn max_delete_percent_sets_the_guard() {
+        let mut doc: Doc = toml::from_str(TOML).unwrap();
+        let opts = doc.sources[0].sync_options(false);
+        assert_eq!(opts.max_delete_percent, DEFAULT_MAX_DELETE_PERCENT);
+        assert!(!opts.allow_mass_delete);
+        let opts = doc.sources[1].sync_options(true);
+        assert_eq!(opts.max_delete_percent, 20);
+        assert!(opts.allow_mass_delete);
+        doc.sources[1].max_delete_percent = Some(101);
+        assert!(doc.sources[1].validate().is_err());
     }
 
     #[test]
