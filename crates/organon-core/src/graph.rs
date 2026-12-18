@@ -66,6 +66,23 @@ pub struct Graph {
     conn: Connection,
 }
 
+/// Filters for [`Graph::find_history_events`]; unset bounds do not filter.
+#[derive(Debug, Default, Clone)]
+pub struct HistoryEventQuery<'a> {
+    /// Earliest `recorded_at`, inclusive (unix seconds).
+    pub from: Option<i64>,
+    /// Latest `recorded_at`, exclusive.
+    pub to_exclusive: Option<i64>,
+    pub path_prefix: Option<&'a str>,
+    pub event: Option<&'a str>,
+    pub include_archive: bool,
+    /// Keyset cursor: only events after this `(recorded_at, id)` in the
+    /// newest-first order, so pages stay stable while new events arrive.
+    pub before: Option<(i64, i64)>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
 /// Outcome of a `rename_entity` call.
 #[derive(Debug, PartialEq)]
 pub enum RenameOutcome {
@@ -338,52 +355,60 @@ impl Graph {
         Ok(entries?)
     }
 
-    /// Query recorded events, including events for files no longer in `entities`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn find_history_events(
-        &self,
-        from: i64,
-        to_exclusive: i64,
-        path_prefix: Option<&str>,
-        event: Option<&str>,
-        include_archive: bool,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Vec<HistoryEntry>> {
+    /// Recorded events matching `q`, including events for files no longer in
+    /// `entities`; newest first, at most `q.limit + 1` rows (one extra tells
+    /// the caller there is more).
+    pub fn find_history_events(&self, q: &HistoryEventQuery<'_>) -> Result<Vec<HistoryEntry>> {
         let cols = "id, entity_id, path, event, old_lifecycle, new_lifecycle, old_path, size_bytes, content_hash, recorded_at, text_change, detail_status, observation_gap";
         let mut query = format!("WITH events AS (SELECT {cols}, 0 AS archived FROM entity_history");
-        if include_archive {
+        if q.include_archive {
             query.push_str(&format!(
                 " UNION ALL SELECT {cols}, 1 AS archived FROM entity_history_archive"
             ));
         }
-        query.push_str(") SELECT * FROM events WHERE recorded_at >= ?1 AND recorded_at < ?2");
-        let mut values = vec![Value::Integer(from), Value::Integer(to_exclusive)];
-        if let Some(prefix) = path_prefix {
+        query.push_str(") SELECT * FROM events WHERE 1 = 1");
+        let mut values: Vec<Value> = Vec::new();
+        let next = |values: &mut Vec<Value>, value: Value| {
+            values.push(value);
+            values.len()
+        };
+        if let Some(from) = q.from {
+            let i = next(&mut values, Value::Integer(from));
+            query.push_str(&format!(" AND recorded_at >= ?{i}"));
+        }
+        if let Some(to) = q.to_exclusive {
+            let i = next(&mut values, Value::Integer(to));
+            query.push_str(&format!(" AND recorded_at < ?{i}"));
+        }
+        if let Some(prefix) = q.path_prefix {
             if prefix == "/" {
                 query.push_str(" AND substr(path, 1, 1) = '/'");
             } else {
+                let i = next(&mut values, Value::Text(prefix.to_string()));
                 query.push_str(&format!(
-                    " AND (path = ?{} OR substr(path, 1, length(?{}) + 1) = ?{} || '/')",
-                    values.len() + 1,
-                    values.len() + 1,
-                    values.len() + 1
+                    " AND (path = ?{i} OR substr(path, 1, length(?{i}) + 1) = ?{i} || '/')"
                 ));
-                values.push(Value::Text(prefix.to_string()));
             }
         }
-        if let Some(event) = event {
-            let index = values.len() + 1;
-            query.push_str(&format!(" AND event = ?{index}"));
-            values.push(Value::Text(event.to_string()));
+        if let Some(event) = q.event {
+            let i = next(&mut values, Value::Text(event.to_string()));
+            query.push_str(&format!(" AND event = ?{i}"));
         }
+        if let Some((recorded_at, id)) = q.before {
+            let r = next(&mut values, Value::Integer(recorded_at));
+            let i = next(&mut values, Value::Integer(id));
+            query.push_str(&format!(
+                " AND (recorded_at < ?{r} OR (recorded_at = ?{r} AND id < ?{i}))"
+            ));
+        }
+        let l = next(
+            &mut values,
+            Value::Integer(q.limit.saturating_add(1) as i64),
+        );
+        let o = next(&mut values, Value::Integer(q.offset as i64));
         query.push_str(&format!(
-            " ORDER BY recorded_at DESC, id DESC, archived ASC LIMIT ?{} OFFSET ?{}",
-            values.len() + 1,
-            values.len() + 2
+            " ORDER BY recorded_at DESC, id DESC, archived ASC LIMIT ?{l} OFFSET ?{o}"
         ));
-        values.push(Value::Integer(limit.saturating_add(1) as i64));
-        values.push(Value::Integer(offset as i64));
         let mut stmt = self.conn.prepare(&query)?;
         let rows = stmt.query_map(params_from_iter(values), |row| {
             Ok(HistoryEntry {

@@ -230,7 +230,7 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 | `get_impact` | Reverse dependencies — what breaks if this file changes |
 | `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits |
 | `get_history` | Lifecycle and content-change history for a file |
-| `query_history_events` | Paged file events between inclusive UTC dates, optionally including the archive |
+| `query_history_events` | File events, newest first, between UTC dates or since a time; cursor-paged |
 | `get_file_content` | Read file text or a line window; large files are capped (20k chars by default) with `next_start_line` |
 | `build_context` | Compact, ranked context pack for a task |
 | `find_duplicates` | Files sharing an identical content hash |
@@ -248,10 +248,13 @@ probability that a file is responsible for the functionality. Connected and
 optional semantic candidates have no percentage. Results include a coverage
 note because ignored, sensitive, unindexed, or truncated content may be absent.
 
-`query_history_events` accepts inclusive UTC `from_date` and `to_date` values
-(`YYYY-MM-DD`), with optional `event`, `path_prefix`, `include_archive`,
-`limit`, and `offset`. Each event reports whether it was archived and whether
-the watcher observed a gap before recording it.
+`query_history_events` takes inclusive UTC `from_date` / `to_date` values
+(`YYYY-MM-DD`) or `since` (unix seconds), with optional `event`, `path_prefix`,
+`include_archive` and `limit`. Pages continue with the returned `next_cursor`,
+which stays stable while new events arrive (`offset` still works). To ask
+"what changed since I last looked", pass the previous response's `latest` as
+`since`. Items carry the changed line and line counts, not the text (call
+`get_history` for that); `archived` and `observation_gap` appear when true.
 
 ## Claude Code
 
