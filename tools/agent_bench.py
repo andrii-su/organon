@@ -198,14 +198,24 @@ def item_text(texts: list[str]) -> str:
 MATCHERS = {"item_paths": item_paths, "items": item_text}
 
 
+def chars_read(text: str, root: str | None) -> int:
+    """Characters of `text` with the repository root written as `.`: organon
+    answers with absolute paths, so a long checkout path (a worktree vs a CI
+    runner) would change the count by ~1,000 characters per task, and grep's
+    output is relative anyway."""
+    return len(text.replace(root, ".")) if root else len(text)
+
+
 def run_organon(
     session: Session,
     calls: list[dict],
     expect: list[str],
     repeat: int,
     match: str | None = None,
+    root: str | None = None,
 ) -> Measure:
-    """Median time of `repeat` rounds of the task's calls, after a warm-up."""
+    """Median time of `repeat` rounds of the task's calls, after a warm-up.
+    Characters are counted relative to `root` (see `chars_read`)."""
     params = [{"name": c["name"], "arguments": c.get("arguments", {})} for c in calls]
     for p in params:
         session.call("tools/call", p)
@@ -225,7 +235,7 @@ def run_organon(
     matched = MATCHERS[match](texts) if match else text
     return Measure(
         calls=len(params),
-        chars=len(text),
+        chars=chars_read(text, root),
         ms=round(statistics.median(rounds), 1),
         recall=recall(matched, expect),
         errors=errors,
@@ -335,7 +345,9 @@ def main() -> int:
     try:
         for task in suite["tasks"]:
             expect = task.get("expect", [])
-            organon = run_organon(session, task["organon"], expect, args.repeat, task.get("match"))
+            organon = run_organon(
+                session, task["organon"], expect, args.repeat, task.get("match"), str(repo)
+            )
             baseline = run_baseline(repo, task.get("baseline", []), expect, task.get("match"))
             results.append(
                 Result(
