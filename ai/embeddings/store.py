@@ -58,6 +58,13 @@ def _where_equals(column: str, value: str) -> str:
     return f"{column} = '{escaped}'"
 
 
+def _where_path_starts_with(prefix: str) -> str:
+    """LanceDB predicate for paths under ``prefix`` (a plain string prefix,
+    like ``str.startswith``), with the literal escaped as in ``_where_equals``."""
+    escaped = prefix.replace("'", "''")
+    return f"starts_with(path, '{escaped}')"
+
+
 def _get_table(db_path: str | None = None):
     import lancedb
 
@@ -159,11 +166,15 @@ def _vector_query(
 ) -> list[dict[str, Any]]:
     """Nearest rows to ``vector``: one per path (newest), scoped, as result dicts.
 
-    Over-fetches so that the prefix filter, the excluded path and duplicate
-    rows per path do not leave fewer than ``limit`` results.
+    The scope is a prefilter, so a small scope inside a large index still gets
+    its own nearest rows (filtering the global nearest rows afterwards could
+    leave none). Over-fetches by one for the excluded path.
     """
-    fetch_limit = limit * 4 if path_prefix else limit + (1 if exclude else 0)
-    results = table.search(vector).limit(fetch_limit).to_list()
+    fetch_limit = limit + (1 if exclude else 0)
+    query = table.search(vector)
+    if path_prefix:
+        query = query.where(_where_path_starts_with(path_prefix), prefilter=True)
+    results = query.limit(fetch_limit).to_list()
     if exclude is not None:
         results = [r for r in results if r["path"] != exclude]
     if path_prefix:
