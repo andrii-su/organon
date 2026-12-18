@@ -1122,6 +1122,7 @@ impl Graph {
         Ok(changed)
     }
 
+<<<<<<< HEAD
     /// Full-text search. Returns (path, rank) pairs sorted by relevance.
     ///
     /// Each word of `query` is a quoted FTS5 phrase, so `graph.rs`,
@@ -1130,6 +1131,11 @@ impl Graph {
     /// Phrases are OR-ed: a file needs any of them, and bm25 ranks files
     /// matching more (and rarer) words first. With AND, a natural-language
     /// query matched only files containing every word, usually none.
+=======
+    /// Full-text search. Returns (path, rank) pairs sorted by relevance; the
+    /// rank is SQLite's `bm25()`, negative, lower is better (see
+    /// [`fts_relevance`]).
+>>>>>>> origin/fix/fts-score-sign
     pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
         let Some(fts_query) = fts_any_term_query(query) else {
             return Ok(vec![]);
@@ -1474,6 +1480,7 @@ fn capture_text(entity: &Entity) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+<<<<<<< HEAD
 /// FTS5 query matching any word of `query`, each word a quoted phrase.
 /// Words are split on whitespace and on characters other than letters,
 /// digits and `_ - / .`; `None` when no word is left.
@@ -1485,6 +1492,14 @@ fn fts_any_term_query(query: &str) -> Option<String> {
         .map(|word| format!("\"{word}\""))
         .collect();
     (!words.is_empty()).then(|| words.join(" OR "))
+=======
+/// Map an FTS5 `bm25()` rank to a relevance in `[0, 1)`, higher is better.
+/// `bm25()` is negative with better matches more negative, so clamping it at
+/// zero (as an older formula did) scored every hit the same.
+pub fn fts_relevance(rank: f64) -> f64 {
+    let strength = (-rank).max(0.0);
+    strength / (1.0 + strength)
+>>>>>>> origin/fix/fts-score-sign
 }
 
 fn text_change(before: &str, after: &str) -> TextChange {
