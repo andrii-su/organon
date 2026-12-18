@@ -436,9 +436,7 @@ def _backfill_relations(
     except Exception as e:
         logger.debug("relations version check failed: %s", e)
         return
-    pending = [
-        scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)
-    ]
+    pending = [scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)]
     if not pending:
         return
     count = 0
