@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tools.agent_bench import (
+    CHECKS,
     MATCHERS,
     Measure,
     Result,
@@ -46,7 +47,7 @@ def test_recall_is_the_share_of_expected_strings_found():
 
 def test_check_reports_each_crossed_threshold():
     task = {"max_chars": 50, "max_ms": 5}
-    assert check(task, measure()) == ["chars 400 > 50", "10 ms > 5 ms"]
+    assert check(task, measure()) == ["chars 400 > 50", "time 10 ms > 5 ms"]
     assert check({}, measure(recall=0.5, errors=["boom"])) == [
         "errors: boom",
         "recall 0.50 < 1.00",
@@ -54,19 +55,32 @@ def test_check_reports_each_crossed_threshold():
     assert check(task, measure(chars=50, ms=5.0)) == []
 
 
+RECALL = "recall 0.00 < 1.00"
+CHARS = "chars 9000 > 6000"
+ERRORS = "errors: no such column"
+
+
 @pytest.mark.parametrize(
     ("failures", "xfail", "failed", "status"),
     [
         ([], None, False, "ok"),
-        (["recall 0.00 < 1.00"], None, True, "FAIL: recall 0.00 < 1.00"),
-        (["recall 0.00 < 1.00"], "bug, see #1", False, "known: bug, see #1"),
+        ([RECALL], None, True, f"FAIL: {RECALL}"),
+        ([RECALL], "bug, see #1", False, "known: bug, see #1"),
+        ([RECALL, CHARS], "bug, see #1", True, f"REGRESSION: {CHARS} (known: bug"),
+        ([ERRORS, RECALL], "bug, see #1", True, f"REGRESSION: {ERRORS} (known"),
         ([], "bug, see #1", True, "XPASS"),
     ],
 )
-def test_xfail_tasks_fail_the_run_only_when_they_pass(failures, xfail, failed, status):
-    result = Result("U1", "q", measure(), measure(), failures, xfail)
+def test_xfail_tasks_fail_the_run_when_they_pass_or_regress(failures, xfail, failed, status):
+    result = Result("U1", "q", measure(), measure(), failures, xfail, ["recall"])
     assert result.failed is failed
     assert result.status.startswith(status)
+
+
+def test_every_failure_message_names_its_check():
+    task = {"max_chars": 1, "max_ms": 1}
+    failures = check(task, measure(recall=0.5, errors=["boom"]))
+    assert [f.split()[0].rstrip(":") for f in failures] == list(CHECKS)
 
 
 def test_markdown_escapes_pipes_in_the_status_column():
@@ -124,3 +138,8 @@ def test_task_files_are_complete(path: Path):
         assert task["organon"] and task["baseline"], task["id"]
         assert {call["name"] for call in task["organon"]} <= TOOLS, task["id"]
         assert task.get("match") in (None, *MATCHERS), task["id"]
+        if "xfail" in task:
+            checks = task.get("xfail_checks")
+            assert checks and set(checks) <= set(CHECKS), f"{task['id']}: xfail_checks"
+        else:
+            assert "xfail_checks" not in task, task["id"]

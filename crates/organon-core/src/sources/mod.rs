@@ -19,7 +19,7 @@ mod state;
 pub mod webdav;
 
 pub use config::{SourceConfig, SourceKind};
-pub use engine::{SyncEngine, SyncOptions, SyncReport};
+pub use engine::{SyncEngine, SyncOptions, SyncReport, SyncStatus};
 pub use revisions::{mirrored_file, MirroredFile, SourceRevision};
 
 /// One file as the source sees it.

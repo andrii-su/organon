@@ -66,6 +66,7 @@ fn history_and_prepare_edit_name_the_source_author() {
         },
         mirror: Some(tmp_path.join("mirror")),
         sync_interval_secs: None,
+        max_delete_percent: None,
     };
     let mut engine = SyncEngine::open(&source.mirror_dir(), &source.state_db()).unwrap();
     let mut adapter = source.open(&|_| None).unwrap();
