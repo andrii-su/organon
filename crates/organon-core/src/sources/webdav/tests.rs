@@ -1,0 +1,261 @@
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::super::http::CurlTransport;
+use super::super::{SyncEngine, SyncOptions};
+use super::*;
+
+const NEXTCLOUD_SAMPLE: &str = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+ <d:response>
+  <d:href>/remote.php/dav/files/me/notes/</d:href>
+  <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>
+   <d:getetag>&quot;dir1&quot;</d:getetag><oc:fileid>10</oc:fileid></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+ </d:response>
+ <d:response>
+  <d:href>/remote.php/dav/files/me/notes/Plan%20A.md</d:href>
+  <d:propstat><d:prop><d:resourcetype/><d:getetag>&quot;e1&quot;</d:getetag>
+   <d:getcontentlength>12</d:getcontentlength><oc:fileid>11</oc:fileid></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+ </d:response>
+ <D:response xmlns:D="DAV:">
+  <D:href>http://example.com/remote.php/dav/files/me/notes/x.txt</D:href>
+  <D:propstat><D:prop><D:getetag>"e2"</D:getetag><D:resourcetype/></D:prop>
+   <D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  <D:propstat><D:prop><oc:fileid/></D:prop>
+   <D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>
+ </D:response>
+</d:multistatus>"#;
+
+#[test]
+fn parses_multistatus_with_any_prefix_and_failed_propstats() {
+    let entries = parse_multistatus(NEXTCLOUD_SAMPLE);
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].is_collection);
+    assert_eq!(
+        entries[1],
+        DavEntry {
+            href: "/remote.php/dav/files/me/notes/Plan%20A.md".into(),
+            is_collection: false,
+            etag: Some("\"e1\"".into()),
+            size: Some(12),
+            file_id: Some("11".into()),
+        }
+    );
+    assert_eq!(entries[2].etag.as_deref(), Some("\"e2\""));
+    assert_eq!(entries[2].file_id, None, "a 404 propstat is ignored");
+}
+
+#[test]
+fn entities_and_percent_encoding_round_trip() {
+    assert_eq!(
+        decode_entities("a &amp; b &lt;&#x41;&#66;&gt; &bogus;"),
+        "a & b <AB> &bogus;"
+    );
+    assert_eq!(
+        percent_decode("Plan%20A%C3%A9.md").as_deref(),
+        Some("Plan Aé.md")
+    );
+    assert_eq!(
+        percent_encode_path("dir/Plan Aé.md"),
+        "dir/Plan%20A%C3%A9.md"
+    );
+    assert_eq!(percent_decode("%zz"), None);
+}
+
+// ── fake server ─────────────────────────────────────────────────────────────
+
+const BASE: &str = "/remote.php/dav/files/me/notes/";
+const AUTH: &str = "Basic bWU6czNjcmV0"; // me:s3cret
+
+#[derive(Default)]
+struct Dav {
+    /// Decoded relative path → (file id, etag, body).
+    files: BTreeMap<String, (String, String, String)>,
+    /// Answer the next N requests with 429.
+    throttle: usize,
+    gets: usize,
+}
+
+impl Dav {
+    fn put(&mut self, path: &str, id: &str, body: &str) {
+        let etag = format!("\"{}-{}\"", id, body.len() + self.files.len());
+        self.files
+            .insert(path.into(), (id.into(), etag, body.into()));
+    }
+
+    fn propfind(&self, dir: &str) -> String {
+        let rel_dir = percent_decode(dir.strip_prefix(BASE).unwrap_or("")).unwrap();
+        let mut out = String::from(
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">"#,
+        );
+        let collection = |href: &str| {
+            format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+        };
+        out.push_str(&collection(dir));
+        let mut subdirs = std::collections::BTreeSet::new();
+        for (path, (id, etag, body)) in &self.files {
+            let Some(rest) = path.strip_prefix(&rel_dir) else {
+                continue;
+            };
+            match rest.split_once('/') {
+                Some((sub, _)) => {
+                    subdirs.insert(format!("{BASE}{}/", percent_encode_path(&format!("{rel_dir}{sub}"))));
+                }
+                None => out.push_str(&format!(
+                    "<d:response><d:href>{BASE}{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{}</d:getetag><d:getcontentlength>{}</d:getcontentlength><oc:fileid>{id}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    percent_encode_path(path),
+                    etag.replace('"', "&quot;"),
+                    body.len()
+                )),
+            }
+        }
+        for sub in subdirs {
+            out.push_str(&collection(&sub));
+        }
+        out.push_str("</d:multistatus>");
+        out
+    }
+}
+
+/// Serve `dav` on a loopback port until the test ends; returns the base URL.
+fn serve(dav: Arc<Mutex<Dav>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                }
+            }
+            let header = |name: &str| {
+                headers
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            };
+            let len: usize = header("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let mut parts = request_line.split_whitespace();
+            let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+
+            let mut dav = dav.lock().unwrap();
+            let (status, extra, payload) = if dav.throttle > 0 {
+                dav.throttle -= 1;
+                (429, "Retry-After: 2\r\n", String::new())
+            } else if header("authorization").as_deref() != Some(AUTH) {
+                (401, "", String::new())
+            } else if method == "PROPFIND" {
+                (207, "", dav.propfind(target))
+            } else if method == "GET" {
+                dav.gets += 1;
+                let rel = percent_decode(target.strip_prefix(BASE).unwrap_or("")).unwrap();
+                match dav.files.get(&rel) {
+                    Some((_, _, body)) => (200, "", body.clone()),
+                    None => (404, "", String::new()),
+                }
+            } else {
+                (405, "", String::new())
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+        }
+    });
+    format!("http://{addr}{BASE}")
+}
+
+fn no_sleep() -> SyncOptions {
+    SyncOptions {
+        max_retries: 3,
+        max_backoff: Duration::from_secs(1),
+        sleep: Box::new(|_| {}),
+    }
+}
+
+#[test]
+fn mirrors_a_webdav_tree_through_curl() {
+    let dav = Arc::new(Mutex::new(Dav::default()));
+    {
+        let mut d = dav.lock().unwrap();
+        d.put("Plan A.md", "11", "plan a");
+        d.put("deep/dir/notes.txt", "12", "notes");
+        d.put("keep.txt", "13", "keep");
+    }
+    let url = serve(dav.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let mut engine = SyncEngine::open(&mirror, &tmp.path().join("state.db")).unwrap();
+    let creds = Some(("me".to_string(), "s3cret".to_string()));
+    let mut source = WebDavSource::new("cloud", &url, CurlTransport::new(creds)).unwrap();
+
+    let r = engine.sync(&mut source, &no_sleep()).unwrap();
+    assert_eq!(r.created, 3, "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(mirror.join("Plan A.md")).unwrap(),
+        "plan a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mirror.join("deep/dir/notes.txt")).unwrap(),
+        "notes"
+    );
+
+    // Rename (same file id), edit, delete; the server throttles once.
+    {
+        let mut d = dav.lock().unwrap();
+        let moved = d.files.remove("deep/dir/notes.txt").unwrap();
+        d.files.insert("archive/notes.txt".into(), moved);
+        d.put("keep.txt", "13", "keep, edited");
+        d.files.remove("Plan A.md");
+        d.throttle = 1;
+        d.gets = 0;
+    }
+    let r = engine.sync(&mut source, &no_sleep()).unwrap();
+    assert_eq!((r.renamed, r.updated, r.deleted), (1, 1, 1), "{r:?}");
+    assert_eq!(
+        dav.lock().unwrap().gets,
+        1,
+        "only the edited file is downloaded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mirror.join("archive/notes.txt")).unwrap(),
+        "notes"
+    );
+    assert!(!mirror.join("deep").exists());
+    assert!(!mirror.join("Plan A.md").exists());
+}
+
+#[test]
+fn wrong_credentials_are_an_auth_error() {
+    let dav = Arc::new(Mutex::new(Dav::default()));
+    let url = serve(dav);
+    let creds = Some(("me".to_string(), "wrong".to_string()));
+    let mut source = WebDavSource::new("cloud", &url, CurlTransport::new(creds)).unwrap();
+    assert!(matches!(source.changes(None), Err(SourceError::Auth(_))));
+}
+
+#[test]
+fn rejects_non_http_urls() {
+    assert!(WebDavSource::new("x", "file:///etc", CurlTransport::new(None)).is_err());
+    assert!(WebDavSource::new("x", "cloud.example.com/dav", CurlTransport::new(None)).is_err());
+}

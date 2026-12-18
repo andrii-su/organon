@@ -64,8 +64,8 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
 
 | Source | Change feed | Cursor | Version | Identity | Status |
 |---|---|---|---|---|---|
-| Git repository / remote | `git diff --name-status -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | planned next |
-| WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | planned next |
+| Git repository / remote | `git diff --raw -z -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | `GitSource` |
+| WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | `WebDavSource` (snapshot walk) |
 | S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | plan |
 | Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
 | Dropbox | `list_folder` + `list_folder/continue`, `longpoll` for push | cursor | `rev` / `content_hash` | path (`id:` for stable id) | plan |
@@ -74,10 +74,16 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
 
 Notes per provider, from their docs:
 
-- **Git.** The cursor is the last synced commit. `git diff -M -z` gives adds,
-  modifications, deletes and renames between two commits; `git show
-  <rev>:<path>` fetches bytes. A force-pushed remote can make the cursor
-  unreachable: treat a failed diff as `CursorExpired`.
+- **Git.** The cursor is the last synced commit. `git diff --raw -z -M`
+  gives adds, modifications, deletes and renames between two commits, with
+  blob ids; `git cat-file blob <id>` fetches bytes. A force-pushed remote can
+  make the cursor unreachable: `git cat-file -e <cursor>^{commit}` failing
+  means `CursorExpired`, and the engine takes a fresh snapshot. Deletes are
+  applied before renames and writes, so a directory replaced by a file
+  syncs. git runs with prompts off (`GIT_TERMINAL_PROMPT=0`, ssh
+  `BatchMode=yes`): missing credentials fail as an auth error instead of
+  hanging. Known limits: one `git cat-file` process per changed file, and
+  non-UTF-8 path names are mirrored lossily.
 - **WebDAV / Nextcloud.** `PROPFIND` with `Depth: 1` per collection (many
   servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
   `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
@@ -115,8 +121,9 @@ Notes per provider, from their docs:
 ## Roadmap
 
 1. Engine, trait and state (this change).
-2. Git adapter: mirror a branch or remote without checking it out.
-3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server.
+2. Git adapter: mirror a branch or remote without checking it out (done).
+3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server (done).
+   Next: skip subtrees whose collection ETag is unchanged; RFC 6578 deltas.
 4. `[[sources]]` config and `organon source sync <name>`; `organon watch`
    syncs configured sources on an interval.
 5. Change history from sources: record the remote author and commit/revision
