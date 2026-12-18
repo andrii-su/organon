@@ -250,3 +250,26 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   (rclone, on localhost). Not verified here: release-build timings, and Rust
   CI on the stacked PRs until their bases merge.
 
+
+### Second part of the night (owner's list 1–7)
+
+- `main` brought to full state: nine merged-but-lost stacked PRs moved into
+  #283 (tests), #284 (search), #285 (sources); the table above says where
+  each PR went. No stacks since; `delete_branch_on_merge` is now on.
+- #287: releases only for PRs labelled `release` (or a manual run); the
+  label exists. Recommended over a daily release.
+- #288 + #289 + homelab #385 (draft): organon as the MCP server in the Paseo
+  pod, with an init container for the binary, a watcher and an indexer
+  sidecar with their own memory limits, a shared watch-root config, and
+  full-text search when the agent container has no Python.
+- #290: agent benchmark (organon vs grep on U1–U8, this repo and
+  itsdangerous), green in CI; it found a hyphen-in-query FTS5 error on
+  `main` (fixed by #284, tracked as `xfail`).
+- #291 + #292: `prepare_edit` warns when the file is changed in another
+  worktree or on an unmerged branch (~50 ms per call, no network, never
+  touches other worktrees' index locks).
+- Waiting on merges: item 7 (source authors/revisions, Drive/Dropbox/
+  OneDrive, WebDAV deltas, rclone in CI) starts after #285; the merge order
+  is under "Open questions".
+- Environment: the Stop hook cannot find `cargo` (the toolchain is only on
+  PATH after `source /workspace/rust/env.sh`); pre-commit passes with it.
