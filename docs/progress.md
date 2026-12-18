@@ -273,3 +273,95 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   is under "Open questions".
 - Environment: the Stop hook cannot find `cargo` (the toolchain is only on
   PATH after `source /workspace/rust/env.sh`); pre-commit passes with it.
+
+### Live-agent benchmark (owner's asks A–F)
+
+The owner's Sonnet 5.5 runs: agents ignored organon (deferred MCP tools), and
+when forced to use it they paid more than grep (T1 $0.34 vs $0.06, 17 vs 4
+turns): search_files returned paths, then whole-file reads of 17–32K chars
+followed. Numbers below are `tools/agent_bench.py` organon calls / chars /
+recall on this repo (indexed copy of `main`), before → after.
+
+| Ask | PR | Task | Before | After |
+|---|---|---|---|---|
+| serverInfo said rmcp 3.14.0 | #293 (merged) | — | — | `organon` + crate version |
+| A matching lines in search_files | #298 | T1 risk levels | 1 / 689 / 0.00 | 1 / 3,016 / 1.00 |
+| | | T4 `*.pem` patterns | 1 / 785 / 0.75 | 1 / 2,406 / 1.00 |
+| B `find_symbol` | #299 | T3 CLI → bridge | tool missing | 2 / 6,282 / 1.00 |
+| C `get_file_content symbol`, 6k default cap | #299 | C get_impact | 1 / 20,835 / 0.00 | 1 / 2,596 / 1.00 |
+| | | graph.rs, no range | ~21K chars | 5,995 + hint |
+| D small explain | #294 | D hybrid + explain | 1 / 9,445 | 1 / 3,492 |
+| E bench updates | #296 | U1, U7 | xfail | ok (979, 4,271) |
+| F README positioning | #297 | — | — | grep for text, organon for impact |
+
+Also: #295 fixes a flaky bridge test ("Text file busy", 4 in 40 runs on
+`main`, 0 in 40 with the fix).
+
+Merge order: #296 first (#298 and #299 touch the same bench file and
+report XPASS until it merges; I rebase them after), then #298, #299, #294,
+#295, #297 in any order; #292 and #287 are independent.
+
+Homelab #385 (draft) now pins organon 1.4.71, the first image with #288
+(full-text fallback without Python); ready for review.
+
+Open: the agents ignored organon because Claude Code defers MCP tools
+behind ToolSearch. A short "use organon for X" line in the project
+CLAUDE.md, or a skill, may matter more than any tool change; worth one
+live run after A–C merge.
+
+### Item 7 (change sources), after #285
+
+- #301: source revision and author per synced version (git: newest commit
+  per file, merges only for conflict resolutions); MCP `get_history` marks
+  events with `source_revision` / `source_author`, `prepare_edit` adds
+  `source` and warns that a sync replaces local edits. Touches `prepare.rs`
+  like #292: whichever merges second gets a small merge from me.
+- #302: token files for OAuth sources (re-read on every request, once more
+  on a 401; raw token or rclone token JSON) and a Dropbox source on them
+  (cursor deltas, `DeleteTree` for deletes, downloads by `rev:`). Not run
+  against the real Dropbox API (no account here). After #301 merges, set
+  Dropbox `revision = rev` (left out to avoid a stack).
+- #303: weekly CI job syncing the S3 and WebDAV sources against `rclone
+  serve`, with a pinned, checksum-verified rclone.
+- Next: Drive and OneDrive on the token file (OneDrive's delta omits item
+  paths, so it needs a folder map between syncs).
+- **Question (WebDAV deltas):** RFC 6578 `sync-collection` looks unusable
+  for files. `rclone serve webdav` answers 405, and I found nothing saying
+  Nextcloud's `remote.php/dav/files` supports it; its docs only show
+  REPORT for filters such as favorites. The practical delta is to skip
+  collections whose ETag is unchanged (Nextcloud changes a folder's ETag
+  when anything below it changes). That needs the previous listing
+  (collection → ETag and children) between syncs, and today the adapter
+  keeps only a cursor string. Recommendation: store that listing as JSON in
+  the source's `state.db` (about 100 B per file), behind a new
+  `ChangeSource` state hook. Waiting for your OK before changing the
+  trait.
+
+### Owner review of the PRs (2026-12-18), in order
+
+The A/B/C search work (#298, #299) is paused until items 1–4 are done.
+
+| # | Item | Where | Status |
+|---|---|---|---|
+| 1 | Mass delete from an empty or partial listing; WebDAV hrefs compared raw | #304 (new) | Done: a guard holds the deletes (empty listing, or more than `max_delete_percent`, default 50, of ≥10 files), keeps the old cursor; `source status`, `--allow-mass-delete`; WebDAV compares decoded NFC paths |
+| 2 | Bench: U1/U7 xfails; regressions hidden as "known" | #296 | Done: xfails removed; `xfail_checks` per task, any other failing check is `REGRESSION`. D's xfail is removed by #294 |
+| 3 | #292 elsewhere: macOS path, budget, parallel, docs | #292 | Done: symlinked root, file and new-directory cases; budget after repo-wide calls; 8 parallel status checks |
+| 4 | #294: description, saved queries, CHANGELOG | #294 | Done: both sentences kept; `run_saved_query` hits compacted; new `CHANGELOG.md` records the contract change |
+| 5 | #287: CLAUDE.md paragraphs, label after merge | #287 | Done: both kept; a label added after the merge needs a manual run (documented) |
+| 6 | #285 follow-ups: http Basic auth, `curl -q`, sync lock, `--max-filesize`, private temp dir, case-insensitive collisions | #305, #306 (new) | Done: #305 curl `-q`, private 0700 dump dir, body cap, WebDAV password needs https off loopback; #306 `state.lock` per source, case-only clashes skipped on case-insensitive mirrors |
+| 7 | `is_likely_test_path` too broad | #307 (new) | Done: needs a code extension and a test name; Rust files under `tests/` still count |
+| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | #308 (new) | Done: both return the fallback warning; lookup injectable for tests |
+| 9 | Bench fairness: grep baselines contain the answer | #309 (new) | Done: whole-repo baselines from the question words, paths scored on both sides, U8/D on shared facts |
+
+Merge notes: #296 and #294 both edit task D in `bench/tasks/organon.json`;
+whichever merges second needs a one-line merge (drop D's `xfail` and
+`xfail_checks`). #298 and #299 need the same after #296 (their tasks lose
+`xfail_checks` with the `xfail`). #304, #306 and #302 touch the sync engine;
+#308 and #294 both split `run_saved_query`; #309 edits task lines next to
+#296's and #294's. In each case the later PR gets a small merge from me.
+
+Open questions from this round (in the PRs):
+- #305: plain `http://` with a WebDAV password is refused off loopback, with
+  no opt-out. Add `allow_insecure_http` for LAN servers?
+- #307: no `#[cfg(test)]` content scan (inline test modules are the source
+  file itself). Wanted anyway?
