@@ -13,7 +13,7 @@ use organon_core::{
     config::OrgConfig,
     entity::Entity,
     freshness,
-    graph::{entity_matches_filter, FindFilter, Graph},
+    graph::{entity_matches_filter, FindFilter, Graph, HistoryEntry, HistoryEventQuery},
     ignore::IgnoreSet,
     python, LockRecover,
 };
@@ -34,6 +34,12 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod bridge;
+pub mod content;
+use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
+pub use content::FileContent;
+use content::WindowRequest;
+
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
 const MAX_MCP_GRAPH_DEPTH: u8 = 5;
@@ -42,6 +48,15 @@ const FRESHNESS_TTL: Duration = Duration::from_secs(30);
 const FRESHNESS_EXAMPLES: usize = 10;
 /// Above this many files the request-path freshness walk gives up ("unknown").
 const FRESHNESS_MAX_FILES: usize = 20_000;
+/// Python bridge worker limits. A warm reply gets 3 minutes; the first start
+/// and first reply get 15, since they may sync the Python environment and
+/// download the embedding model. An idle worker exits after 10 minutes, so an
+/// idle MCP server does not hold the model in memory.
+const BRIDGE_WORKER_TIMEOUTS: WorkerTimeouts = WorkerTimeouts {
+    reply: Duration::from_secs(180),
+    cold: Duration::from_secs(900),
+    idle: Duration::from_secs(600),
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -130,10 +145,15 @@ pub struct QueryFilesResponse {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryHistoryEventsRequest {
-    /// First UTC calendar date, inclusive (YYYY-MM-DD).
-    pub from_date: String,
-    /// Last UTC calendar date, inclusive (YYYY-MM-DD).
-    pub to_date: String,
+    /// First UTC calendar date, inclusive (YYYY-MM-DD). Give this or `since`.
+    pub from_date: Option<String>,
+    /// Last UTC calendar date, inclusive (YYYY-MM-DD). Default: no limit.
+    pub to_date: Option<String>,
+    /// Only events recorded at or after this unix time (seconds). Pass the
+    /// previous response's `latest` to see what changed since then.
+    pub since: Option<i64>,
+    /// `next_cursor` of the previous page; stable while new events arrive.
+    pub cursor: Option<String>,
     pub path_prefix: Option<String>,
     /// created, modified, renamed, deleted, or lifecycle.
     pub event: Option<String>,
@@ -144,9 +164,70 @@ pub struct QueryHistoryEventsRequest {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct QueryHistoryEventsResponse {
-    pub items: Vec<serde_json::Value>,
+    pub items: Vec<HistoryEventItem>,
     pub has_more: bool,
+    /// Pass as `cursor` for the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// Newest `recorded_at` on this page: pass as `since` to poll for newer
+    /// events (events in that same second are returned again).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<i64>,
     pub coverage_note: String,
+}
+
+/// One history event, without content: `get_history` on the path has the
+/// changed text.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HistoryEventItem {
+    pub id: i64,
+    /// created, modified, renamed, deleted, or lifecycle.
+    pub event: String,
+    pub path: String,
+    pub recorded_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_lifecycle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_lifecycle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<i64>,
+    /// First changed line of a text change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_line: Option<usize>,
+    /// Lines replaced and lines written by that change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_lines: Option<usize>,
+    /// Intermediate changes may be missing before this event.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub observation_gap: bool,
+    /// Read from the history archive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+impl From<HistoryEntry> for HistoryEventItem {
+    fn from(entry: HistoryEntry) -> Self {
+        let change = entry.text_change.as_ref();
+        Self {
+            id: entry.id,
+            event: entry.event,
+            path: entry.path,
+            recorded_at: entry.recorded_at,
+            old_path: entry.old_path,
+            old_lifecycle: entry.old_lifecycle,
+            new_lifecycle: entry.new_lifecycle,
+            size_bytes: entry.size_bytes,
+            changed_line: change.map(|c| c.start_line),
+            removed_lines: change.map(|c| c.before.lines().count()),
+            added_lines: change.map(|c| c.after.lines().count()),
+            observation_gap: entry.observation_gap,
+            archived: entry.archived,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -310,13 +391,6 @@ pub struct RelationGraph {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct FileContent {
-    pub path: String,
-    pub content: String,
-    pub chars: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SearchFilesResponse {
     pub items: Vec<SearchHit>,
     #[serde(default)]
@@ -369,6 +443,8 @@ pub struct McpService {
     config: OrgConfig,
     scope: Option<PathBuf>,
     freshness_cache: Arc<Mutex<Option<(Instant, IndexFreshness)>>>,
+    /// Long-lived Python bridge, started on the first Python call.
+    bridge_worker: Arc<Mutex<Option<BridgeWorker>>>,
 }
 
 #[derive(Clone)]
@@ -413,6 +489,20 @@ pub struct BuildContextRequest {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PathRequest {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetFileContentRequest {
+    pub path: String,
+    /// First line to return, 1-based (default 1).
+    pub start_line: Option<usize>,
+    /// Last line to return, inclusive (default: end of file).
+    pub end_line: Option<usize>,
+    /// Character cap (default 20000, max 100000). The window ends at a whole
+    /// line; `next_start_line` says where to continue.
+    pub max_chars: Option<usize>,
+    /// Prefix lines with their number and a tab (default false).
+    pub line_numbers: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -541,6 +631,7 @@ impl McpService {
             config,
             scope,
             freshness_cache: Arc::new(Mutex::new(None)),
+            bridge_worker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -646,44 +737,74 @@ impl McpService {
         &self,
         request: &QueryHistoryEventsRequest,
     ) -> Result<QueryHistoryEventsResponse> {
-        let from = NaiveDate::parse_from_str(&request.from_date, "%Y-%m-%d")?;
-        let to = NaiveDate::parse_from_str(&request.to_date, "%Y-%m-%d")?;
-        if to < from {
-            bail!("to_date must be on or after from_date");
+        let day_start = |date: &str| -> Result<i64> {
+            Ok(NaiveDate::parse_from_str(date, "%Y-%m-%d")?
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp())
+        };
+        let from_date = request.from_date.as_deref().map(day_start).transpose()?;
+        let to_exclusive = match request.to_date.as_deref() {
+            Some(date) => Some(
+                NaiveDate::parse_from_str(date, "%Y-%m-%d")?
+                    .succ_opt()
+                    .ok_or_else(|| anyhow::anyhow!("to_date is out of range"))?
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp(),
+            ),
+            None => None,
+        };
+        if from_date.is_none() && request.since.is_none() {
+            bail!("give from_date or since");
         }
-        let from_timestamp = from.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-        let to_exclusive = to
-            .succ_opt()
-            .ok_or_else(|| anyhow::anyhow!("to_date is out of range"))?
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp();
+        let from = from_date.max(request.since);
+        if let (Some(from), Some(to)) = (from, to_exclusive) {
+            if to <= from {
+                bail!("to_date must be on or after from_date and since");
+            }
+        }
+        if request.cursor.is_some() && request.offset.unwrap_or(0) > 0 {
+            // A resent offset would skip rows on every cursor page.
+            bail!("use cursor or offset, not both");
+        }
         if let Some(event) = request.event.as_deref() {
             if !["created", "modified", "renamed", "deleted", "lifecycle"].contains(&event) {
                 bail!("invalid event '{event}'");
             }
         }
+        let before = request
+            .cursor
+            .as_deref()
+            .map(parse_history_cursor)
+            .transpose()?;
         let prefix = self.effective_prefix(request.path_prefix.as_deref())?;
         let limit = request.limit.unwrap_or(20).clamp(1, MAX_MCP_RESULTS);
-        let mut entries = self.open_graph()?.find_history_events(
-            from_timestamp,
+        let mut entries = self.open_graph()?.find_history_events(&HistoryEventQuery {
+            from,
             to_exclusive,
-            prefix.as_deref(),
-            request.event.as_deref(),
-            request.include_archive.unwrap_or(false),
+            path_prefix: prefix.as_deref(),
+            event: request.event.as_deref(),
+            include_archive: request.include_archive.unwrap_or(false),
+            before,
             limit,
-            request.offset.unwrap_or(0),
-        )?;
+            offset: request.offset.unwrap_or(0),
+        })?;
         let has_more = entries.len() > limit;
         entries.truncate(limit);
+        let next_cursor = has_more
+            .then(|| entries.last())
+            .flatten()
+            .map(|last| format!("{}:{}", last.recorded_at, last.id));
+        let latest = entries.iter().map(|entry| entry.recorded_at).max();
         Ok(QueryHistoryEventsResponse {
-            items: entries
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<serde_json::Result<Vec<_>>>()?,
+            items: entries.into_iter().map(HistoryEventItem::from).collect(),
             has_more,
-            coverage_note: "UTC calendar dates are inclusive. Scope filters the recorded path, so a rename out of scope may be absent. Events reflect watcher observations; observation_gap=true means intermediate changes may be missing. Archived events appear only with include_archive=true.".to_string(),
+            next_cursor,
+            latest,
+            coverage_note: "Newest first. UTC calendar dates are inclusive. Scope filters the recorded path, so a rename out of scope may be absent. Events reflect watcher observations; observation_gap=true means intermediate changes may be missing. Archived events appear only with include_archive=true.".to_string(),
         })
     }
 
@@ -1469,18 +1590,33 @@ impl McpService {
         })
     }
 
+    /// Whole file text, up to the default character cap.
     pub fn get_file_content(&self, path: &str) -> Result<FileContent> {
+        self.get_file_window(path, WindowRequest::default())
+    }
+
+    /// A line window of a file's text. Plain UTF-8 files are read directly;
+    /// binary formats (PDF) go through the Python extractor first.
+    pub fn get_file_window(&self, path: &str, req: WindowRequest) -> Result<FileContent> {
         let path = normalize_request_path(path);
         self.ensure_in_scope(&path)?;
         if organon_core::sensitive::is_sensitive(Path::new(&path)) {
             bail!("content withheld: {path} is a sensitive file (secrets or keys)");
         }
+        if let Some(window) = content::read_text_window(Path::new(&path), req)? {
+            return Ok(window);
+        }
         let output = self.python_bridge(&serde_json::json!({
             "op": "extract_text",
             "path": path,
         }))?;
-        let result: FileContent = serde_json::from_str(&output)?;
-        Ok(result)
+        #[derive(Deserialize)]
+        struct Extracted {
+            content: String,
+        }
+        let extracted: Extracted = serde_json::from_str(&output)?;
+        content::window_from_reader(&path, extracted.content.as_bytes(), req)
+            .ok_or_else(|| anyhow::anyhow!("extracted text of {path} is not valid UTF-8"))
     }
 
     pub fn entities_resource(&self) -> Result<String> {
@@ -1591,22 +1727,75 @@ impl McpService {
         organon_core::config::organon_home().join("saved_queries.json")
     }
 
-    /// Invoke the Python AI layer via the argument-safe bridge. The request is
-    /// passed as JSON in ORGANON_BRIDGE_ARGS rather than interpolated into a
-    /// `python -c` snippet, so user-controlled strings never reach Python source.
-    ///
-    /// Runs through `uv run --project <organon-root>`, like the CLI, so the
-    /// bridge finds the `ai` package however the binary was installed.
+    fn bridge_env(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "ORGANON_VECTORS_DB".to_string(),
+                self.config.indexer.vectors_path.clone(),
+            ),
+            (
+                "ORGANON_EMBED_MODEL".to_string(),
+                self.config.indexer.embed_model.clone(),
+            ),
+        ]
+    }
+
+    /// Invoke the Python AI layer: through the session's long-lived bridge
+    /// worker when it is available, else a one-shot `python -m ai.bridge`.
     fn python_bridge(&self, args: &serde_json::Value) -> Result<String> {
         // Resolve the AI layer only from ORGANON_PYTHON_PROJECT or the binary's
         // own location, never from the workspace the server was started in.
         let root = python::trusted_python_project_root()?;
-        let invocation = bridge_invocation(&root);
+        // One worker serves one request at a time. A concurrent call does not
+        // queue behind it (a long request would stall every tool): it runs a
+        // one-shot bridge instead.
+        let mut guard = match self.bridge_worker.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                debug!("bridge worker busy; using a one-shot bridge call");
+                return self.python_bridge_once(&root, args);
+            }
+        };
+        let worker = guard.get_or_insert_with(|| {
+            let invocations = std::iter::once(bridge_invocation(&root))
+                .chain(fallback_bridge_invocations(&root))
+                .map(|mut invocation| {
+                    invocation.args.push("--serve".to_string());
+                    invocation
+                })
+                .collect();
+            BridgeWorker::new(invocations, self.bridge_env(), BRIDGE_WORKER_TIMEOUTS)
+        });
+        let result = worker.request(args);
+        drop(guard);
+        match result {
+            Ok(output) => Ok(output),
+            Err(WorkerError::Remote(message)) => {
+                bail!("python error: {message}{}", remediation_hint(&message))
+            }
+            // Running the request again one-shot would hang the same way,
+            // with no time limit.
+            Err(err @ WorkerError::Timeout(_)) => bail!("{err}"),
+            Err(err @ WorkerError::Transport(_)) => {
+                debug!("{err}; using a one-shot bridge call");
+                self.python_bridge_once(&root, args)
+            }
+        }
+    }
+
+    /// One-shot bridge call. The request is passed as JSON in
+    /// ORGANON_BRIDGE_ARGS rather than interpolated into a `python -c`
+    /// snippet, so user-controlled strings never reach Python source.
+    ///
+    /// Runs through `uv run --project <organon-root>`, like the CLI, so the
+    /// bridge finds the `ai` package however the binary was installed.
+    fn python_bridge_once(&self, root: &Path, args: &serde_json::Value) -> Result<String> {
+        let invocation = bridge_invocation(root);
         debug!("python_bridge: {}", invocation.display());
         let run = |inv: &python::PythonInvocation| {
             let mut cmd = inv.command();
-            cmd.env("ORGANON_VECTORS_DB", &self.config.indexer.vectors_path)
-                .env("ORGANON_EMBED_MODEL", &self.config.indexer.embed_model)
+            cmd.envs(self.bridge_env())
                 .env("ORGANON_BRIDGE_ARGS", args.to_string());
             cmd.output()
         };
@@ -1618,7 +1807,7 @@ impl McpService {
             // `-m ai.bridge` always resolves to Organon's own package.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut started = None;
-                for fallback in fallback_bridge_invocations(&root) {
+                for fallback in fallback_bridge_invocations(root) {
                     match run(&fallback) {
                         Ok(out) => {
                             debug!("python_bridge: uv not found, used {}", fallback.display());
@@ -1647,14 +1836,30 @@ impl McpService {
         };
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            let hint = if stderr.contains("No module named") {
-                format!("\n{}", python::python_remediation())
-            } else {
-                String::new()
-            };
-            bail!("python error (exit {}):\n{stderr}{hint}", out.status);
+            bail!(
+                "python error (exit {}):\n{stderr}{}",
+                out.status,
+                remediation_hint(&stderr)
+            );
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// Parse a `next_cursor` (`<recorded_at>:<id>`).
+fn parse_history_cursor(cursor: &str) -> Result<(i64, i64)> {
+    cursor
+        .split_once(':')
+        .and_then(|(at, id)| Some((at.parse().ok()?, id.parse().ok()?)))
+        .ok_or_else(|| anyhow::anyhow!("invalid cursor '{cursor}'"))
+}
+
+/// Setup advice when Python failed for lack of a package.
+fn remediation_hint(message: &str) -> String {
+    if message.contains("No module named") {
+        format!("\n{}", python::python_remediation())
+    } else {
+        String::new()
     }
 }
 
@@ -1788,7 +1993,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Find observed file history events between inclusive UTC dates (YYYY-MM-DD), optionally including archived events. Filter by scope and event; results are paged and show observation gaps."
+        description = "Find observed file history events, newest first: between inclusive UTC dates (YYYY-MM-DD) or since a unix time (pass `latest` back as `since` to see what changed). Filter by scope and event; page with `next_cursor`. Items have no content: call get_history on a path for the changed text."
     )]
     async fn query_history_events(
         &self,
@@ -1921,13 +2126,21 @@ impl OrganonMcpServer {
             .map_err(|e| e.to_string())
     }
 
-    #[tool(description = "Extract text content for file.")]
+    #[tool(
+        description = "Read a file's text (PDFs are extracted), whole or as a line window: start_line/end_line (1-based, inclusive), max_chars (default 20000). If `truncated`, continue from `next_start_line`. Sensitive files are withheld."
+    )]
     async fn get_file_content(
         &self,
-        Parameters(req): Parameters<PathRequest>,
+        Parameters(req): Parameters<GetFileContentRequest>,
     ) -> Result<Json<FileContent>, String> {
+        let window = WindowRequest {
+            start_line: req.start_line.unwrap_or(1),
+            end_line: req.end_line,
+            max_chars: req.max_chars.unwrap_or(content::DEFAULT_MAX_CHARS),
+            line_numbers: req.line_numbers.unwrap_or(false),
+        };
         self.service
-            .get_file_content(&req.path)
+            .get_file_window(&req.path, window)
             .map(Json)
             .map_err(|e| e.to_string())
     }
@@ -2433,6 +2646,33 @@ mod tests {
         assert!(!err.contains("zzz"), "{err}");
     }
 
+    #[test]
+    fn get_file_window_reads_text_line_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("big.rs");
+        let text: String = (1..=500).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&file, &text).unwrap();
+        let (svc, _graph, _db) = temp_scoped_service(root.to_str().unwrap());
+
+        let req = WindowRequest {
+            start_line: 100,
+            end_line: Some(101),
+            ..Default::default()
+        };
+        let w = svc.get_file_window(file.to_str().unwrap(), req).unwrap();
+        assert_eq!(w.content, "line 100\nline 101\n");
+        assert_eq!(w.total_lines, 500);
+
+        let capped = WindowRequest {
+            max_chars: 100,
+            ..Default::default()
+        };
+        let w = svc.get_file_window(file.to_str().unwrap(), capped).unwrap();
+        assert!(w.truncated);
+        assert_eq!(w.next_start_line, Some(w.end_line + 1));
+    }
+
     fn temp_scoped_service(scope: &str) -> (McpService, Graph, NamedTempFile) {
         let file = NamedTempFile::new().unwrap();
         let path = file.path().to_path_buf();
@@ -2651,8 +2891,10 @@ mod tests {
                 .unwrap();
         }
         let mut request = QueryHistoryEventsRequest {
-            from_date: "2026-11-01".to_string(),
-            to_date: "2026-11-02".to_string(),
+            from_date: Some("2026-11-01".to_string()),
+            to_date: Some("2026-11-02".to_string()),
+            since: None,
+            cursor: None,
             path_prefix: None,
             event: None,
             include_archive: Some(true),
@@ -2660,13 +2902,13 @@ mod tests {
             offset: Some(0),
         };
         let page = service.query_history_events(&request).unwrap();
-        assert_eq!(page.items[0]["event"], "modified");
-        assert_eq!(page.items[0]["observation_gap"], true);
+        assert_eq!(page.items[0].event, "modified");
+        assert!(page.items[0].observation_gap);
         assert!(page.has_more);
         request.offset = Some(1);
         let page = service.query_history_events(&request).unwrap();
-        assert_eq!(page.items[0]["event"], "created");
-        assert_eq!(page.items[0]["archived"], true);
+        assert_eq!(page.items[0].event, "created");
+        assert!(page.items[0].archived);
         assert!(!page.has_more);
         request.offset = None;
         request.include_archive = Some(false);
@@ -2682,7 +2924,84 @@ mod tests {
         request.path_prefix = Some("/tmp/other".to_string());
         assert!(service.query_history_events(&request).is_err());
         request.path_prefix = None;
-        request.to_date = "2026-10-31".to_string();
+        request.to_date = Some("2026-10-31".to_string());
+        assert!(service.query_history_events(&request).is_err());
+    }
+
+    #[test]
+    fn query_history_events_since_and_cursor() {
+        let (service, _graph, file) = temp_scoped_service("/tmp/work");
+        let connection = rusqlite::Connection::open(file.path()).unwrap();
+        let change = r#"{"start_line":3,"before":"a\nb\n","after":"x\n"}"#;
+        for (id, at) in [(1, 100), (2, 200), (3, 200), (4, 300)] {
+            connection
+                .execute(
+                    "INSERT INTO entity_history (id, entity_id, path, event, recorded_at, text_change, observation_gap)
+                     VALUES (?1, 'id', '/tmp/work/a.rs', 'modified', ?2, ?3, 0)",
+                    rusqlite::params![id, at, change],
+                )
+                .unwrap();
+        }
+        let mut request = QueryHistoryEventsRequest {
+            from_date: None,
+            to_date: None,
+            since: Some(200),
+            cursor: None,
+            path_prefix: None,
+            event: None,
+            include_archive: None,
+            limit: Some(2),
+            offset: None,
+        };
+        let page = service.query_history_events(&request).unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, [4, 3]);
+        assert_eq!(page.latest, Some(300));
+        assert_eq!(page.next_cursor.as_deref(), Some("200:3"));
+        // A new event arrives between pages; the cursor page is unaffected.
+        connection
+            .execute(
+                "INSERT INTO entity_history (id, entity_id, path, event, recorded_at, observation_gap)
+                 VALUES (5, 'id', '/tmp/work/a.rs', 'deleted', 400, 0)",
+                [],
+            )
+            .unwrap();
+        request.cursor = page.next_cursor;
+        let page = service.query_history_events(&request).unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, [2]);
+        assert!(!page.has_more);
+        // Items carry line counts, not the changed text.
+        let item = serde_json::to_value(&page.items[0]).unwrap();
+        assert_eq!(item["changed_line"], 3);
+        assert_eq!(
+            (item["removed_lines"].clone(), item["added_lines"].clone()),
+            (2.into(), 1.into())
+        );
+        assert!(item.get("text_change").is_none() && item.get("observation_gap").is_none());
+
+        request.cursor = Some("300:4".into());
+        request.offset = Some(2);
+        assert!(
+            service.query_history_events(&request).is_err(),
+            "cursor and offset together"
+        );
+        request.offset = None;
+        request.since = Some(2_000_000_000); // 2033
+        request.to_date = Some("2026-11-30".into());
+        assert!(
+            service.query_history_events(&request).is_err(),
+            "to_date before since"
+        );
+        request.to_date = None;
+        request.since = None;
+        request.cursor = None;
+        assert!(
+            service.query_history_events(&request).is_err(),
+            "needs from_date or since"
+        );
+        request.since = Some(0);
+        request.cursor = Some("garbage".into());
         assert!(service.query_history_events(&request).is_err());
     }
 
