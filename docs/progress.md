@@ -164,14 +164,20 @@ that depends on an unmerged PR waits for it or joins it in one PR.
    `agent-bench.yml`). It found a bug on `main` (a hyphen in a
    `build_context` query is an FTS5 error), fixed by #284; tracked as
    `xfail` until then.
-6. Multi-agent: "who else is changing this file" in `prepare_edit`. Design
-   in docs/ first, then code. Next.
+6. Multi-agent: design #291 (`docs/multi-agent.md`), code #292
+   (`prepare_edit` lists other worktrees with uncommitted changes and
+   unmerged branches touching the file, as `elsewhere` plus a warning).
 7. From the earlier list: source authors/revisions in history; a token-file
    helper, then Drive/Dropbox/OneDrive; WebDAV deltas and skipping
-   unchanged subtrees; an rclone check in CI. With the sources stack on
-   `main` (#285), these no longer need to wait.
+   unchanged subtrees; an rclone check in CI. **Waiting for #285** (the
+   adapters they extend); by the no-stacks rule each starts from `main`
+   after it merges.
 
 ### Open questions (owner)
+
+- Merge order that avoids rework: #284 (search fix) before #290 (benchmark,
+  then drop its two `xfail` lines); #288 before homelab #385 (image digest);
+  #291 and #292 together; #285 unblocks item 7.
 
 - After #284 merges, the agent benchmark (#290) reports XPASS on two
   organon tasks and fails until their `xfail` lines are removed; whichever
