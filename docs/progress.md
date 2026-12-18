@@ -173,6 +173,13 @@ that depends on an unmerged PR waits for it or joins it in one PR.
    adapters they extend); by the no-stacks rule each starts from `main`
    after it merges.
 
+### Repository settings
+
+- 2026-12-18: the owner turned on `delete_branch_on_merge` in organon, mfhub
+  and melotheon, so a merged base branch is deleted and the PRs on it move to
+  `main`. Stale branches of closed PRs also disappear after merges, which
+  cuts the noise in `prepare_edit`'s `elsewhere` (#292).
+
 ### Open questions (owner)
 
 - Merge order that avoids rework: #284 (search fix) before #290 (benchmark,

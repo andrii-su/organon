@@ -59,8 +59,10 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Query-time refresh (`ai/freshness.py`) has a file budget and a time budget.
   Tests that check one budget must lift the other, or they fail on slow runners.
-- `delete_branch_on_merge` is off, so GitHub never retargets a PR whose
-  base branch merged; merging it then lands it on the old branch, not `main`.
+- `delete_branch_on_merge` is on (since 2026-12-18): GitHub deletes a merged
+  head branch and retargets PRs based on it to `main`. Before that, such PRs
+  were merged into the stale base branch and never reached `main`. Stacks
+  are still avoided (rule above).
 - Every merge to `main` is released automatically: the `release-merge` job in
   `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
   security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
