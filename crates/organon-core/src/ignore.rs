@@ -30,8 +30,15 @@ pub const BUILT_IN_SEGMENTS: &[&str] = &[
     ".nuxt",
 ];
 
+/// Suffix of the temporary files a source sync writes before renaming them
+/// into place. They are never indexed: if the watcher saw one, the rename
+/// onto the real file would replace that file's entity (id and history).
+pub const SYNC_TEMP_SUFFIX: &str = ".organon-sync";
+
 fn is_builtin_ignored(segment: &str) -> bool {
-    BUILT_IN_SEGMENTS.contains(&segment) || segment.ends_with(".egg-info")
+    BUILT_IN_SEGMENTS.contains(&segment)
+        || segment.ends_with(".egg-info")
+        || segment.ends_with(SYNC_TEMP_SUFFIX)
 }
 
 pub struct IgnoreSet {
@@ -92,10 +99,19 @@ impl IgnoreSet {
             return true;
         }
 
-        // Layer 3: .organonignore gitignore rules
+        // Layer 3: .organonignore gitignore rules. A file inside an ignored
+        // directory (`logs/`) is ignored too, as in git and as the
+        // reconcile walk (which prunes ignored directories) already treats
+        // it. Only paths under the root may be matched against parents: the
+        // ignore crate panics otherwise.
         if let Some(gi) = &self.gitignore {
             let is_dir = path.is_dir();
-            if gi.matched(path, is_dir).is_ignore() {
+            let matched = if path.starts_with(gi.path()) {
+                gi.matched_path_or_any_parents(path, is_dir)
+            } else {
+                gi.matched(path, is_dir)
+            };
+            if matched.is_ignore() {
                 return true;
             }
         }
@@ -115,6 +131,31 @@ pub fn is_ignored_default(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_temp_files_are_ignored() {
+        let rules = IgnoreSet::load(Path::new("/tmp/work"), &[]);
+        assert!(rules.is_ignored(Path::new("/tmp/work/notes/.plan.md.organon-sync")));
+        assert!(!rules.is_ignored(Path::new("/tmp/work/notes/plan.md")));
+        assert!(!rules.is_ignored(Path::new("/tmp/work/notes/plan.md.conflict-1700000000")));
+    }
+
+    #[test]
+    fn files_inside_ignored_directories_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".organonignore"), "logs/\ngenerated\n*.tmp\n").unwrap();
+        std::fs::create_dir_all(root.join("logs/2026")).unwrap();
+        std::fs::create_dir_all(root.join("src/generated")).unwrap();
+        let rules = IgnoreSet::load(&root, &[]);
+        assert!(rules.is_ignored(&root.join("logs/2026/a.log")));
+        assert!(rules.is_ignored(&root.join("src/generated/api.rs")));
+        assert!(rules.is_ignored(&root.join("src/x.tmp")));
+        assert!(!rules.is_ignored(&root.join("src/main.rs")));
+        assert!(!rules.is_ignored(&root.join("logs.md")));
+        // Outside the root: no panic, no parent matching.
+        assert!(!rules.is_ignored(Path::new("/elsewhere/logs/a.log")));
+    }
 
     #[test]
     fn ignores_swift_build_and_python_package_metadata() {
