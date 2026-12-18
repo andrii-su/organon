@@ -36,9 +36,11 @@ use serde::{Deserialize, Serialize};
 
 pub mod bridge;
 pub mod content;
+pub mod prepare;
 use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
 pub use content::FileContent;
 use content::WindowRequest;
+pub use prepare::{PrepareEditRequest, PrepareEditResponse};
 
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
@@ -412,13 +414,79 @@ pub struct ContextPack {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ContextItem {
     pub path: String,
+    /// Ranking score, rounded to three decimals.
     pub score: f64,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub snippet: Option<String>,
-    pub relations: Vec<GraphEdge>,
-    pub recent_history: Vec<serde_json::Value>,
+    /// Up to 8 relations of this item; each names only the other file.
+    pub relations: Vec<ContextRelation>,
+    /// Up to 3 latest events, newest first; `get_history` has full records.
+    pub recent_history: Vec<ContextEvent>,
+}
+
+/// A relation of a context item: `to` for edges going out of the item,
+/// `from` for edges pointing at it.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ContextRelation {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+impl ContextRelation {
+    fn of(item: &str, from: String, to: String, kind: String) -> Self {
+        if from == item {
+            Self {
+                kind,
+                to: Some(to),
+                from: None,
+            }
+        } else {
+            Self {
+                kind,
+                to: None,
+                from: Some(from),
+            }
+        }
+    }
+}
+
+/// One history event of a context item, without content hashes or diff bodies.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ContextEvent {
+    /// "created" | "modified" | "lifecycle" | "renamed" | "deleted".
+    pub event: String,
+    /// Unix seconds.
+    pub recorded_at: i64,
+    /// Previous path, on "renamed" events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// Lifecycle after the event, when it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<String>,
+    /// First changed line, when the text diff was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_line: Option<usize>,
+}
+
+impl From<organon_core::graph::HistoryEntry> for ContextEvent {
+    fn from(entry: organon_core::graph::HistoryEntry) -> Self {
+        Self {
+            event: entry.event,
+            recorded_at: entry.recorded_at,
+            old_path: entry.old_path,
+            lifecycle: entry
+                .new_lifecycle
+                .filter(|new| entry.old_lifecycle.as_ref() != Some(new)),
+            changed_line: entry.text_change.map(|change| change.start_line),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -543,6 +611,10 @@ pub struct ImpactRequest {
     pub path: String,
     /// BFS depth for reverse-dependency traversal (default 5).
     pub depth: Option<u8>,
+    /// Max entries to return (default 50, max 100). `total` counts all.
+    pub limit: Option<usize>,
+    /// Entries to skip, for the next page when `has_more` is true.
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -558,8 +630,27 @@ pub struct ImpactResponse {
     /// Reasons the result may be incomplete (stale index, unindexed target).
     pub warnings: Vec<String>,
     pub index: IndexFreshness,
-    /// Impact entries, sorted by depth then path. Fields: path, kind, depth.
+    /// One page of impact entries, sorted by depth then path. Fields: path,
+    /// kind, depth.
     pub entries: Vec<serde_json::Value>,
+    /// More entries follow; call again with `offset` + `entries.len()`.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Default page size of `get_impact`.
+const DEFAULT_IMPACT_PAGE: usize = 50;
+
+impl ImpactResponse {
+    /// Keep entries `offset..offset + limit`; `total` and the risk fields
+    /// still describe all entries.
+    fn page(mut self, offset: usize, limit: usize) -> Self {
+        let limit = limit.clamp(1, MAX_MCP_RESULTS);
+        let end = offset.saturating_add(limit);
+        self.has_more = self.entries.len() > end;
+        self.entries = self.entries.into_iter().skip(offset).take(limit).collect();
+        self
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -891,7 +982,7 @@ impl McpService {
     }
 
     pub fn get_entity(&self, path: &str) -> Result<Option<Entity>> {
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         self.open_graph()?.get_by_path(&path)
     }
@@ -900,7 +991,7 @@ impl McpService {
     pub fn get_entity_response(&self, path: &str) -> Result<GetEntityResponse> {
         let entity = self.get_entity(path)?;
         let file_status = file_status(
-            &normalize_request_path(path),
+            &self.resolve_path(path),
             entity.as_ref(),
             &self.config,
             self.scope.as_deref(),
@@ -1034,7 +1125,7 @@ impl McpService {
         include_archive: bool,
     ) -> Result<HistoryResponse> {
         let limit = limit.min(MAX_MCP_RESULTS);
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let entries = self
             .open_graph()?
@@ -1053,7 +1144,7 @@ impl McpService {
 
     pub fn get_impact(&self, path: &str, depth: u8) -> Result<ImpactResponse> {
         let depth = depth.min(MAX_MCP_GRAPH_DEPTH);
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let entries: Vec<_> = self
             .open_graph()?
@@ -1107,6 +1198,7 @@ impl McpService {
             path,
             depth,
             entries: entries_json,
+            has_more: false,
         })
     }
 
@@ -1245,7 +1337,7 @@ impl McpService {
         path_prefix: Option<&str>,
     ) -> Result<(Vec<SearchHit>, Option<RefreshStats>)> {
         let limit = limit.min(MAX_MCP_RESULTS);
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let path_prefix = self.effective_prefix(path_prefix)?;
         let output = self.python_bridge(&serde_json::json!({
@@ -1278,7 +1370,7 @@ impl McpService {
     }
 
     pub fn get_graph(&self, path: &str, depth: u8) -> Result<RelationGraph> {
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         let graph = self.open_graph()?;
         let depth = depth.min(3);
@@ -1495,7 +1587,7 @@ impl McpService {
         if query.is_none() && seed_path.is_none() {
             bail!("provide query or path");
         }
-        let seed_path = seed_path.map(canonical_path_string);
+        let seed_path = seed_path.map(|path| self.resolve_path(path));
         if let Some(path) = &seed_path {
             self.ensure_in_scope(path)?;
         }
@@ -1553,12 +1645,12 @@ impl McpService {
                 .into_iter()
                 .filter(|(from, to, _)| self.path_in_scope(from) && self.path_in_scope(to))
                 .take(8)
-                .map(|(from, to, kind)| GraphEdge { from, to, kind })
+                .map(|(from, to, kind)| ContextRelation::of(&hit.path, from, to, kind))
                 .collect();
             let recent_history = graph
                 .get_history(&hit.path, 3)?
                 .into_iter()
-                .filter_map(|entry| serde_json::to_value(entry).ok())
+                .map(ContextEvent::from)
                 .collect();
             let (lifecycle, summary) = entity
                 .map(|e| (Some(e.lifecycle.as_str().to_string()), e.summary))
@@ -1567,7 +1659,7 @@ impl McpService {
             remaining = remaining.saturating_sub(hit.path.len() + snippet_len + 256);
             items.push(ContextItem {
                 path: hit.path,
-                score: hit.score,
+                score: (hit.score * 1000.0).round() / 1000.0,
                 source: hit.source,
                 lifecycle,
                 summary,
@@ -1595,7 +1687,7 @@ impl McpService {
     /// A line window of a file's text. Plain UTF-8 files are read directly;
     /// binary formats (PDF) go through the Python extractor first.
     pub fn get_file_window(&self, path: &str, req: WindowRequest) -> Result<FileContent> {
-        let path = normalize_request_path(path);
+        let path = self.resolve_path(path);
         self.ensure_in_scope(&path)?;
         if organon_core::sensitive::is_sensitive(Path::new(&path)) {
             bail!("content withheld: {path} is a sensitive file (secrets or keys)");
@@ -1673,7 +1765,7 @@ impl McpService {
     }
 
     fn effective_prefix(&self, requested: Option<&str>) -> Result<Option<String>> {
-        let requested = requested.map(canonical_path_string);
+        let requested = requested.map(|prefix| self.resolve_path(prefix));
         match (&self.scope, requested) {
             (Some(scope), Some(prefix)) => {
                 let scope = scope.to_string_lossy();
@@ -1685,6 +1777,19 @@ impl McpService {
             }
             (Some(scope), None) => Ok(Some(scope.to_string_lossy().to_string())),
             (None, prefix) => Ok(prefix),
+        }
+    }
+
+    /// Absolute, canonical form of a path from a request. A relative path is
+    /// taken from the session scope (agents often name files relative to the
+    /// project), or from the server's working directory when there is no
+    /// scope.
+    fn resolve_path(&self, path: &str) -> String {
+        match &self.scope {
+            Some(scope) if Path::new(path).is_relative() => {
+                canonical_path_string(&scope.join(path).to_string_lossy())
+            }
+            _ => canonical_path_string(path),
         }
     }
 
@@ -2160,6 +2265,19 @@ impl OrganonMcpServer {
     }
 
     #[tool(
+        description = "Call before editing a file. One compact answer: index status and lifecycle, impact (risk, direct/total dependents, top dependents), files it uses, likely tests with reasons, and the last commits (author, date, subject). Paths are relative to `root`; `path` may be relative too. Read `warnings` before trusting impact."
+    )]
+    async fn prepare_edit(
+        &self,
+        Parameters(req): Parameters<PrepareEditRequest>,
+    ) -> Result<Json<PrepareEditResponse>, String> {
+        self.service
+            .prepare_edit(&req.path, req.limit.unwrap_or(prepare::DEFAULT_LIST))
+            .map(Json)
+            .map_err(|e| e.to_string())
+    }
+
+    #[tool(
         description = "Reverse dependency analysis: show what files import/depend on a given file. Useful before rename, refactor, or delete. Check `warnings` and `index.status`: a stale index means dependents can be missing."
     )]
     async fn get_impact(
@@ -2168,7 +2286,12 @@ impl OrganonMcpServer {
     ) -> Result<Json<ImpactResponse>, String> {
         self.service
             .get_impact(&req.path, req.depth.unwrap_or(5))
-            .map(Json)
+            .map(|response| {
+                Json(response.page(
+                    req.offset.unwrap_or(0),
+                    req.limit.unwrap_or(DEFAULT_IMPACT_PAGE),
+                ))
+            })
             .map_err(|e| e.to_string())
     }
 
@@ -2495,22 +2618,38 @@ fn parse_date_to_timestamp(date: &str) -> Result<i64> {
         .timestamp())
 }
 
+/// Canonical form of `path`; for a path that does not exist (a deleted
+/// file's history), `.` and `..` are resolved lexically, so `scope/../x`
+/// cannot pass a prefix check as if it were inside `scope`.
 fn canonical_path_string(path: &str) -> String {
     let path = Path::new(path);
     std::fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
+        .unwrap_or_else(|_| lexically_normalized(path))
         .to_string_lossy()
         .to_string()
+}
+
+fn lexically_normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn path_within_prefix(path: &str, prefix: &str) -> bool {
     path == prefix
         || (prefix == "/" && path.starts_with('/'))
         || path.starts_with(&format!("{prefix}/"))
-}
-
-fn normalize_request_path(path: &str) -> String {
-    canonical_path_string(path)
 }
 
 fn path_query_hint(path: &str) -> String {
@@ -2644,6 +2783,60 @@ mod tests {
     }
 
     #[test]
+    fn prepare_edit_summarises_impact_tests_and_uses_with_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = |rel: &str| root.join(rel).display().to_string();
+        let (svc, graph, _db) = temp_scoped_service(root.to_str().unwrap());
+        for rel in [
+            "src/auth.rs",
+            "src/api.rs",
+            "src/main.rs",
+            "src/util.rs",
+            "tests/auth_test.rs",
+        ] {
+            graph.upsert(&test_entity(&p(rel))).unwrap();
+        }
+        graph
+            .upsert_relation(&p("src/api.rs"), &p("src/auth.rs"), "imports")
+            .unwrap();
+        graph
+            .upsert_relation(&p("src/main.rs"), &p("src/api.rs"), "imports")
+            .unwrap();
+        graph
+            .upsert_relation(&p("src/auth.rs"), &p("src/util.rs"), "imports")
+            .unwrap();
+        graph
+            .upsert_relation(&p("tests/auth_test.rs"), &p("src/auth.rs"), "imports")
+            .unwrap();
+
+        // A relative request path resolves against the session scope.
+        let brief = svc.prepare_edit("src/auth.rs", 10).unwrap();
+
+        assert_eq!(brief.path, "src/auth.rs");
+        assert_eq!(brief.root.as_deref(), root.to_str());
+        assert_eq!(brief.lifecycle.as_deref(), Some("active"));
+        assert_eq!((brief.impact.direct, brief.impact.total), (2, 3));
+        assert_eq!(
+            brief.impact.dependents,
+            ["src/api.rs", "tests/auth_test.rs", "src/main.rs"]
+        );
+        assert_eq!(brief.uses, ["src/util.rs"]);
+        assert_eq!(brief.tests[0].path, "tests/auth_test.rs");
+        assert!(
+            brief.tests[0].why.contains("name match"),
+            "{}",
+            brief.tests[0].why
+        );
+        assert!(!brief.tests[0].why.contains("test file"));
+        assert!(brief.commits.is_empty(), "not a git repository");
+
+        let short = svc.prepare_edit(&p("src/auth.rs"), 1).unwrap();
+        assert_eq!(short.impact.dependents.len(), 1);
+        assert_eq!(short.impact.more, 2);
+    }
+
+    #[test]
     fn get_file_window_reads_text_line_ranges() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -2681,6 +2874,35 @@ mod tests {
             graph,
             file,
         )
+    }
+
+    #[test]
+    fn relative_paths_are_taken_from_the_session_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/lib.rs");
+        std::fs::write(&file, "pub fn a() {}\n").unwrap();
+        let (service, graph, _db) = temp_scoped_service(root.to_str().unwrap());
+        graph
+            .upsert(&Entity::from_path(file.to_str().unwrap()).unwrap())
+            .unwrap();
+
+        for request in ["src/lib.rs", "./src/lib.rs", file.to_str().unwrap()] {
+            let entity = service.get_entity(request).unwrap();
+            assert_eq!(
+                entity.map(|e| e.path).as_deref(),
+                file.to_str(),
+                "{request}"
+            );
+        }
+        assert_eq!(
+            service.effective_prefix(Some("src")).unwrap().as_deref(),
+            root.join("src").to_str()
+        );
+        // `..` still cannot leave the scope.
+        assert!(service.get_entity("../outside.rs").is_err());
+        assert!(service.effective_prefix(Some("..")).is_err());
     }
 
     #[test]
@@ -3368,6 +3590,78 @@ mod tests {
         assert_eq!(context.budget_chars, MAX_MCP_CONTEXT_BUDGET);
     }
 
+    #[test]
+    fn impact_pages_keep_totals_and_flag_more() {
+        let (svc, graph, _file) = temp_service();
+        graph.upsert(&test_entity("/tmp/core.rs")).unwrap();
+        for i in 0..5 {
+            graph
+                .upsert_relation(&format!("/tmp/user{i}.rs"), "/tmp/core.rs", "imports")
+                .unwrap();
+        }
+        let full = svc.get_impact("/tmp/core.rs", 1).unwrap();
+        assert_eq!(full.total, 5);
+
+        let first = full.clone().page(0, 2);
+        assert_eq!(
+            (first.entries.len(), first.has_more, first.total),
+            (2, true, 5)
+        );
+        let last = full.clone().page(4, 2);
+        assert_eq!((last.entries.len(), last.has_more), (1, false));
+        assert_eq!(last.entries[0], full.entries[4]);
+        assert!(full.page(10, 2).entries.is_empty());
+    }
+
+    #[test]
+    fn build_context_items_are_compact() {
+        let (svc, graph, _file) = temp_service();
+        graph.upsert(&test_entity("/tmp/main.rs")).unwrap();
+        graph
+            .upsert_relation("/tmp/main.rs", "/tmp/lib.rs", "imports")
+            .unwrap();
+        graph
+            .upsert_relation("/tmp/cli.rs", "/tmp/main.rs", "imports")
+            .unwrap();
+
+        let context = svc
+            .build_context(BuildContextParams {
+                query: None,
+                seed_path: Some("/tmp/main.rs"),
+                path_prefix: None,
+                budget_chars: 4000,
+                limit: 5,
+                mode: SearchMode::Fts,
+                metadata_filter: &FindFilter::default(),
+            })
+            .unwrap();
+        let item = &context.items[0];
+        let value = serde_json::to_value(item).unwrap();
+        let relations = value["relations"].as_array().unwrap();
+        assert!(relations.contains(&serde_json::json!({"kind": "imports", "to": "/tmp/lib.rs"})));
+        assert!(relations.contains(&serde_json::json!({"kind": "imports", "from": "/tmp/cli.rs"})));
+        for event in value["recent_history"].as_array().unwrap() {
+            let keys: Vec<&str> = event
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert!(
+                keys.iter().all(|k| [
+                    "event",
+                    "recorded_at",
+                    "old_path",
+                    "lifecycle",
+                    "changed_line"
+                ]
+                .contains(k)),
+                "unexpected history keys {keys:?}"
+            );
+        }
+        assert_eq!(value.get("summary").is_some(), item.summary.is_some());
+    }
+
     #[tokio::test]
     async fn tool_schemas_include_structured_outputs() {
         let server = OrganonMcpServer::new(McpService::default());
@@ -3386,6 +3680,7 @@ mod tests {
             "get_file_content",
             "get_history",
             "get_impact",
+            "prepare_edit",
             "find_duplicates",
             "search_similar",
             "list_saved_queries",

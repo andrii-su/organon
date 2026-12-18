@@ -7,8 +7,10 @@ pub mod graph;
 pub mod ignore;
 pub mod lifecycle;
 pub mod python;
+pub mod related;
 pub mod scanner;
 pub mod sensitive;
+pub mod sources;
 pub mod watcher;
 pub mod workspace;
 

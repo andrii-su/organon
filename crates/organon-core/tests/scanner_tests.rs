@@ -127,3 +127,34 @@ fn scan_second_run_upserts_not_duplicates() {
     let all = graph.lock().unwrap().all().unwrap();
     assert_eq!(all.len(), 1);
 }
+
+#[test]
+fn scan_writes_many_files_in_batches_with_snapshots() {
+    // More files than one write batch, so several transactions commit.
+    let dir = TempDir::new().unwrap();
+    for i in 0..600 {
+        fs::write(dir.path().join(format!("f{i}.txt")), format!("line {i}\n")).unwrap();
+    }
+    let (graph, _f) = temp_graph();
+    let ignore_set = IgnoreSet::load(dir.path(), &[]);
+    let stats = scanner::scan(
+        dir.path().to_str().unwrap(),
+        Arc::clone(&graph),
+        &ignore_set,
+        false,
+    )
+    .unwrap();
+    assert_eq!((stats.indexed, stats.errors), (600, 0));
+    assert_eq!(graph.lock().unwrap().all().unwrap().len(), 600);
+
+    // The snapshot read during the scan is the "before" text of the first edit.
+    let path = fs::canonicalize(dir.path().join("f7.txt")).unwrap();
+    let path = path.to_str().unwrap();
+    fs::write(path, "edited\n").unwrap();
+    let g = graph.lock().unwrap();
+    g.upsert(&organon_core::entity::Entity::from_path(path).unwrap())
+        .unwrap();
+    let history = g.get_history(path, 10).unwrap();
+    let modified = history.iter().find(|e| e.event == "modified").unwrap();
+    assert_eq!(modified.text_change.as_ref().unwrap().before, "line 7\n");
+}

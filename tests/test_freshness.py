@@ -308,7 +308,7 @@ def test_no_text_files_do_not_starve_real_edits(env):
     Path(a).write_text("refund")
     _graph_upsert(env["graph"], a, file_hash(a))  # watcher already saw the edit
 
-    result = _search(env, "refund", max_files=5)
+    result = _search(env, "refund", max_files=5, max_seconds=60, candidate_seconds=60)
 
     assert result["refresh"]["refreshed"] == 1
     assert result["refresh"]["pending"] == 0

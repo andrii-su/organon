@@ -89,6 +89,7 @@ Add this to your Claude Desktop `mcpServers` config:
 | `find_duplicates` | Identify exact duplicate groups |
 | `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime |
 | `get_impact` | Reverse-dependency impact for a file |
+| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits; paths relative to the scope |
 | `list_saved_queries` | List persisted named queries |
 | `run_saved_query` | Execute a named query |
 | `list_by_lifecycle` | Filter entities by lifecycle state (active, stale, archived) |
@@ -103,9 +104,14 @@ Add this to your Claude Desktop `mcpServers` config:
    - `search_files` to find relevant code.
    - `get_entity` and `get_graph` to understand entry points and dependencies.
    - `get_file_content` to read the actual source.
+   - `prepare_edit` before editing a file: one short answer with impact,
+     related tests and recent commits. Use `get_impact` for the full list of
+     dependents.
    - `get_impact` before editing to understand blast radius. If `warnings` is
      non-empty or `index.status` is `stale`, dependents may be missing: confirm
-     with a text search before a rename or refactor.
+     with a text search before a rename or refactor. It returns 50 entries per
+     page (`limit` up to 100); `total` counts all of them, and `has_more` means
+     the next page starts at `offset` + the entries returned.
    - `get_history` to distinguish active files from stale context.
    - `build_context` for a single compact pack when starting a new task.
 
@@ -125,8 +131,11 @@ organon impact path/to/file.rs --depth 3
 organon cleanup --dry-run
 ```
 
-`organon context` produces the same shape as the `build_context` MCP tool and
-is useful for inspecting what the agent receives.
+`organon context` ranks the same files as the `build_context` MCP tool and is
+useful for inspecting what the agent receives. The MCP pack is more compact:
+each relation names only the other file (`to` or `from`), and history events
+carry `event`, `recorded_at` and, when known, `old_path`, `lifecycle` and
+`changed_line`. Use `get_history` for full records with diff text.
 
 `get_history` groups edits observed within five seconds into one event. For
 readable files up to 256 KiB it includes the changed text region with `before`,

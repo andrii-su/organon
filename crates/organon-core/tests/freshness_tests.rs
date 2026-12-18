@@ -291,3 +291,24 @@ fn walk_limit_is_an_error() {
     assert!(freshness::quick_drift(&g, &fx.root(), &fx.ignore, false, Some(3)).is_err());
     assert!(freshness::quick_drift(&g, &fx.root(), &fx.ignore, false, Some(5)).is_ok());
 }
+
+#[test]
+fn reconcile_records_reads_of_unchanged_files() {
+    let fx = Fx::new();
+    let p = fx.write("read.txt", "x");
+    fx.index(&p);
+    let before = fx.graph.lock().unwrap().get_by_path(&p).unwrap().unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_accessed(later))
+        .unwrap();
+
+    let s = freshness::reconcile(&fx.graph, &fx.root(), &fx.ignore, false).unwrap();
+    assert_eq!((s.accessed, s.updated), (1, 0));
+    let after = fx.graph.lock().unwrap().get_by_path(&p).unwrap().unwrap();
+    assert!(after.accessed_at > before.accessed_at);
+    assert_eq!(after.modified_at, before.modified_at);
+}
