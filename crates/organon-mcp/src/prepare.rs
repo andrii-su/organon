@@ -19,7 +19,8 @@ use crate::McpService;
 const IMPACT_DEPTH: u8 = 3;
 /// Commits listed by default.
 const DEFAULT_COMMITS: usize = 3;
-/// Time for checking other worktrees for uncommitted changes to the file.
+/// Time for checking other worktrees for uncommitted changes to the file
+/// (after the repository-wide git calls; see `changes_elsewhere`).
 const ELSEWHERE_BUDGET: Duration = Duration::from_millis(300);
 /// Default and maximum length of each path list.
 pub const DEFAULT_LIST: usize = 10;

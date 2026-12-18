@@ -22,8 +22,10 @@ use crate::git::{parse_commits, CommitInfo};
 /// One other line of work that changes the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// Branch name; a remote branch without a local one keeps its remote
-    /// prefix (`origin/x`). Detached worktrees show `(detached)`.
+    /// Branch name. Remote branches are folded into their local name
+    /// (`origin/x` is reported as `x`, with or without a local `x`), so a
+    /// pushed branch and its local copy are one entry. Detached worktrees
+    /// show `(detached)`.
     pub branch: String,
     /// Worktree where the branch is checked out, if any.
     pub worktree: Option<PathBuf>,
@@ -73,13 +75,13 @@ struct Worktree {
 ///
 /// Commits older than `window_days` are ignored (abandoned and squash-merged
 /// branches keep their commits forever), and a window of 0 turns the whole
-/// check off. `budget` is a deadline for the per-worktree status checks (a
-/// check still running at the deadline is stopped and counted as skipped);
-/// the few repository-wide git calls before them are not budgeted. Outside
+/// check off. `budget` limits the per-worktree status checks, which run in
+/// parallel (at most [`PARALLEL_STATUS`] at once) and start after the few
+/// repository-wide git calls; a check still running when it runs out is
+/// stopped and counted as skipped. Outside
 /// git, or when git fails, the answer is empty: this is context, never a
 /// reason to fail a request.
 pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Elsewhere {
-    let deadline = Instant::now() + budget;
     let Some(dir) = file.parent().filter(|_| window_days > 0) else {
         return Elsewhere::default();
     };
@@ -87,7 +89,14 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
         return Elsewhere::default();
     };
     let own_root = canonical(&own_root);
-    let Ok(rel) = canonical(file)
+    // The file may not exist yet (only on another branch): resolve its
+    // directory, which does, so `/var/..` and `/private/var/..` (macOS) or a
+    // symlinked checkout still match the root git reports.
+    let Some(name) = file.file_name() else {
+        return Elsewhere::default();
+    };
+    let Ok(rel) = canonical(dir)
+        .join(name)
         .strip_prefix(&own_root)
         .map(Path::to_path_buf)
     else {
@@ -151,9 +160,15 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
         }
     }
 
-    let mut skipped_worktrees = 0;
-    for worktree in worktrees.iter().filter(|w| canonical(&w.path) != own_root) {
-        let status = match git_until(
+    // Budgeted from here: the repository-wide calls above must finish for
+    // any answer, the worktree checks can be skipped one by one.
+    let deadline = Instant::now() + budget;
+    let others: Vec<&Worktree> = worktrees
+        .iter()
+        .filter(|w| canonical(&w.path) != own_root)
+        .collect();
+    let statuses = parallel_map(&others, PARALLEL_STATUS, |worktree| {
+        git_until(
             &worktree.path,
             &[
                 "status",
@@ -163,7 +178,11 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
                 &rel_arg,
             ],
             deadline,
-        ) {
+        )
+    });
+    let mut skipped_worktrees = 0;
+    for (worktree, status) in others.into_iter().zip(statuses) {
+        let status = match status {
             Some(out) => out.and_then(|out| out.lines().next().map(describe_status)),
             None => {
                 skipped_worktrees += 1;
@@ -205,6 +224,39 @@ pub fn changes_elsewhere(file: &Path, window_days: u32, budget: Duration) -> Els
         changes,
         skipped_worktrees,
     }
+}
+
+/// Worktree status checks run at once: enough to cover a typical set of
+/// agent worktrees within the budget, few enough not to swamp the disk.
+pub const PARALLEL_STATUS: usize = 8;
+
+/// `f` over `items` on up to `threads` threads; results in input order.
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads.clamp(1, items.len().max(1)) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let result = f(item);
+                *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("every item was mapped")
+        })
+        .collect()
 }
 
 /// One line summary for agents, or `None` when nothing changes elsewhere.
@@ -438,6 +490,23 @@ mod tests {
     }
 
     #[test]
+    fn parallel_map_keeps_input_order_and_bounds_threads() {
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        let items: Vec<u64> = (0..20).collect();
+        let out = parallel_map(&items, 4, |&n| {
+            let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5 * (20 - n) % 13));
+            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            n * 2
+        });
+        assert_eq!(out, (0..20).map(|n| n * 2).collect::<Vec<_>>());
+        assert!(peak.into_inner() <= 4);
+        assert!(parallel_map(&[] as &[u8], 4, |_| 0).is_empty());
+    }
+
+    #[test]
     fn describe_status_names_porcelain_codes() {
         assert_eq!(describe_status(" M a.rs"), "modified");
         assert_eq!(describe_status("A  a.rs"), "added");
@@ -590,6 +659,16 @@ mod tests {
         let behind = changes_elsewhere(&me.join("u.rs"), 14, Duration::from_secs(10));
         let names: Vec<_> = behind.changes.iter().map(|c| c.branch.as_str()).collect();
         assert_eq!(names, ["main"]);
+        // The same through a symlinked checkout (as /var -> /private/var on
+        // macOS), for a file that does not exist here yet.
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&me, &link).unwrap();
+            let via_link = changes_elsewhere(&link.join("u.rs"), 14, Duration::from_secs(10));
+            let names: Vec<_> = via_link.changes.iter().map(|c| c.branch.as_str()).collect();
+            assert_eq!(names, ["main"]);
+        }
 
         // Glob characters in a path are literal: `[c].rs` is not `c.rs`.
         std::fs::write(me.join("src/[c].rs"), "1\n").unwrap();
