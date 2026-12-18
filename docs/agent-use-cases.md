@@ -125,6 +125,9 @@ Each row was measured on its PR's branch; see the PR for details.
 | U2–U5 before an edit | 3–4 calls, 1 714–2 002 B | 1 `prepare_edit` call, 666–712 B | #256 |
 | `get_impact` graph.rs dependents | 0 (vs 21 by `grep`) | 21 | #262 |
 | `get_impact` hub file, depth 5 | unbounded | 50 per page, `has_more` | #267 |
+| `query_history_events`, 1 modified event (40-line edit) | 2 919 B | 539 B; `since` + cursor | #273 |
+| `search_files` fts ranking | every hit 1.0, path order | bm25 order | #274 |
+| FTS rows cut at 4 000 chars | 66 of 125 | 0 (256 KB per file) | #275 |
 
 Indexing and watching:
 

@@ -32,6 +32,14 @@ Independent, each from `main`:
   indexed by the scanner and watcher (found by the #266 review).
 - #272 perf(scan): batched write transactions, snapshot text read in parallel.
   Cold scan of 10.5k files ~35 s → ~13.9 s (debug build); same DB contents.
+  Review fix: `BEGIN IMMEDIATE`, so a concurrent writer cannot fail a batch.
+- #273 feat(mcp): `query_history_events` with `since`, `latest` and a stable
+  cursor; items without the changed text. A modified event 2,919 → 539 B.
+- #274 fix(search): full-text hits all scored 1.0 (`bm25()` is negative), so
+  fts results came back in path order; now ranked by bm25.
+- #275 fix(index): FTS kept only the first 4,000 characters of each file
+  (66 of 125 rows cut on this repo); now up to 256 KB, with a one-time
+  backfill that does not re-embed.
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -112,7 +120,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 23 PRs (#250–#272): 11 independent of each other, the rest in two stacks
+- 26 PRs (#250–#275): 11 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
@@ -126,6 +134,8 @@ repo-policy checks until their base merges. Their Rust tests were run locally
   - `build_context` −30% bytes (#264);
   - the Rust relation graph went from empty to useful: graph.rs dependents
     0 → 21 (#262).
+- Search quality: full-text search ranked nothing (#274) and saw only the
+  first 4,000 characters of each file (#275); both fixed.
 - Change sources: the trait and engine, plus git, WebDAV/Nextcloud and S3
   adapters, all tested against local fakes (no network, no keys). Drive,
   Dropbox and OneDrive are planned in [sources.md](sources.md).
