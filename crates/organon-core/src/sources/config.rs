@@ -1,0 +1,217 @@
+//! `[[sources]]` entries in `config.toml`.
+//!
+//! ```toml
+//! [[sources]]
+//! name = "upstream"
+//! kind = "git"
+//! repo = "/home/me/code/project"
+//! rev = "origin/main"          # default HEAD
+//! fetch = "origin"             # optional: git fetch before each sync
+//!
+//! [[sources]]
+//! name = "notes"
+//! kind = "webdav"
+//! url = "https://cloud.example.com/remote.php/dav/files/me/notes/"
+//! user = "me"
+//! password_env = "ORGANON_NOTES_PASSWORD"   # the secret stays in the environment
+//! ```
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use super::git::GitSource;
+use super::http::CurlTransport;
+use super::webdav::WebDavSource;
+use super::ChangeSource;
+
+/// One configured change source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    /// Letters, digits, `-` and `_`; names the mirror and state directory.
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: SourceKind,
+    /// Absolute mirror directory (default `$ORGANON_HOME/sources/<name>/files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<PathBuf>,
+}
+
+/// Where the files come from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum SourceKind {
+    Git {
+        repo: PathBuf,
+        #[serde(default = "default_rev")]
+        rev: String,
+        /// Remote to fetch before each sync.
+        #[serde(default)]
+        fetch: Option<String>,
+    },
+    Webdav {
+        url: String,
+        #[serde(default)]
+        user: Option<String>,
+        /// Name of the environment variable holding the password or app token.
+        #[serde(default)]
+        password_env: Option<String>,
+    },
+}
+
+fn default_rev() -> String {
+    "HEAD".to_string()
+}
+
+impl SourceConfig {
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
+            SourceKind::Git { .. } => "git",
+            SourceKind::Webdav { .. } => "webdav",
+        }
+    }
+
+    /// Reject names that cannot be a directory name, and relative mirrors.
+    pub fn validate(&self) -> Result<()> {
+        let valid = !self.name.is_empty()
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            bail!(
+                "source name {:?}: use letters, digits, '-' and '_'",
+                self.name
+            );
+        }
+        if let Some(mirror) = &self.mirror {
+            if !mirror.is_absolute() {
+                bail!("source {}: mirror must be an absolute path", self.name);
+            }
+        }
+        Ok(())
+    }
+
+    fn home(&self) -> PathBuf {
+        crate::config::organon_home()
+            .join("sources")
+            .join(&self.name)
+    }
+
+    pub fn mirror_dir(&self) -> PathBuf {
+        self.mirror
+            .clone()
+            .unwrap_or_else(|| self.home().join("files"))
+    }
+
+    pub fn state_db(&self) -> PathBuf {
+        self.home().join("state.db")
+    }
+
+    /// Build the source. Secrets are read from the environment here, so a
+    /// missing variable fails before any request is made.
+    pub fn open(&self, env: &dyn Fn(&str) -> Option<String>) -> Result<Box<dyn ChangeSource>> {
+        self.validate()?;
+        Ok(match &self.kind {
+            SourceKind::Git { repo, rev, fetch } => {
+                Box::new(GitSource::new(&self.name, repo, rev, fetch.as_deref()))
+            }
+            SourceKind::Webdav {
+                url,
+                user,
+                password_env,
+            } => {
+                let credentials = match (user, password_env) {
+                    (Some(user), Some(var)) => {
+                        let secret = env(var).filter(|v| !v.is_empty()).with_context(|| {
+                            format!(
+                                "source {}: environment variable {var} is not set",
+                                self.name
+                            )
+                        })?;
+                        Some((user.clone(), secret))
+                    }
+                    (None, None) => None,
+                    _ => bail!(
+                        "source {}: set both user and password_env, or neither",
+                        self.name
+                    ),
+                };
+                Box::new(WebDavSource::new(
+                    &self.name,
+                    url,
+                    CurlTransport::new(credentials),
+                )?)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Doc {
+        sources: Vec<SourceConfig>,
+    }
+
+    const TOML: &str = r#"
+[[sources]]
+name = "upstream"
+kind = "git"
+repo = "/code/project"
+fetch = "origin"
+
+[[sources]]
+name = "notes"
+kind = "webdav"
+url = "https://cloud.example.com/dav/notes/"
+user = "me"
+password_env = "NOTES_TOKEN"
+mirror = "/data/notes"
+"#;
+
+    #[test]
+    fn parses_both_kinds_with_defaults() {
+        let doc: Doc = toml::from_str(TOML).unwrap();
+        assert_eq!(
+            doc.sources[0].kind,
+            SourceKind::Git {
+                repo: "/code/project".into(),
+                rev: "HEAD".into(),
+                fetch: Some("origin".into()),
+            }
+        );
+        assert_eq!(doc.sources[1].kind_name(), "webdav");
+        assert_eq!(doc.sources[1].mirror_dir(), PathBuf::from("/data/notes"));
+    }
+
+    #[test]
+    fn secrets_come_from_the_environment_only() {
+        let doc: Doc = toml::from_str(TOML).unwrap();
+        let notes = &doc.sources[1];
+        let err = notes.open(&|_| None).err().unwrap().to_string();
+        assert!(err.contains("NOTES_TOKEN is not set"), "{err}");
+        let ok = notes.open(&|k| (k == "NOTES_TOKEN").then(|| "t0ken".to_string()));
+        assert_eq!(ok.unwrap().name(), "notes");
+    }
+
+    #[test]
+    fn rejects_bad_names_relative_mirrors_and_half_credentials() {
+        let mut cfg: SourceConfig = toml::from_str::<Doc>(TOML).unwrap().sources[1].clone();
+        cfg.name = "../x".into();
+        assert!(cfg.validate().is_err());
+        cfg.name = "ok".into();
+        cfg.mirror = Some("relative".into());
+        assert!(cfg.validate().is_err());
+        cfg.mirror = None;
+        cfg.kind = SourceKind::Webdav {
+            url: "https://x/".into(),
+            user: Some("me".into()),
+            password_env: None,
+        };
+        assert!(cfg.open(&|_| None).is_err());
+    }
+}

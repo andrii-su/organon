@@ -60,6 +60,35 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
 - **Writes are atomic**: a temporary file in the same directory, then rename,
   so the watcher never indexes half a file.
 
+## Usage
+
+```toml
+# ~/.organon/config.toml
+[[sources]]
+name = "upstream"            # letters, digits, - and _
+kind = "git"
+repo = "/home/me/code/project"
+rev = "origin/main"          # default HEAD
+fetch = "origin"             # optional: git fetch before each sync
+
+[[sources]]
+name = "notes"
+kind = "webdav"
+url = "https://cloud.example.com/remote.php/dav/files/me/notes/"
+user = "me"
+password_env = "ORGANON_NOTES_PASSWORD"   # app password, read from the environment
+# mirror = "/abs/path"       # default ~/.organon/sources/<name>/files
+```
+
+```bash
+organon source list
+organon source sync            # all sources; or: organon source sync notes --json
+organon watch ~/.organon/sources/notes/files   # index a mirror like any directory
+```
+
+WebDAV sources need `curl` on `PATH`. A sync that fails for one source still
+syncs the others and exits non-zero.
+
 ## Providers
 
 | Source | Change feed | Cursor | Version | Identity | Status |
@@ -88,7 +117,10 @@ Notes per provider, from their docs:
   servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
   `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
   across renames). Collection ETags change when anything below changes, so an
-  unchanged collection ETag lets the walk skip that subtree. RFC 6578
+  unchanged collection ETag lets the walk skip that subtree. `WebDavSource`
+  keeps the root ETag in its cursor on servers that report `oc:fileid`
+  (Nextcloud, ownCloud): an unchanged root ends the sync after one request;
+  other servers are walked every time. RFC 6578
   `sync-collection` gives real deltas where the server supports it; it
   reports removed members as 404 and truncation as 507.
   ([RFC 6578](https://www.rfc-editor.org/rfc/rfc6578.html),
@@ -123,9 +155,10 @@ Notes per provider, from their docs:
 1. Engine, trait and state (this change).
 2. Git adapter: mirror a branch or remote without checking it out (done).
 3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server (done).
-   Next: skip subtrees whose collection ETag is unchanged; RFC 6578 deltas.
-4. `[[sources]]` config and `organon source sync <name>`; `organon watch`
-   syncs configured sources on an interval.
+   An unchanged Nextcloud root ends a sync after one request (done). Next:
+   skip unchanged subtrees (needs the previous listing); RFC 6578 deltas.
+4. `[[sources]]` config and `organon source sync <name>` (done). Next:
+   `organon watch` syncs configured sources on an interval.
 5. Change history from sources: record the remote author and commit/revision
    with each event, so `prepare_edit` can say who changed a synced file.
 6. S3, Drive, Dropbox and OneDrive adapters behind the same trait, each with
