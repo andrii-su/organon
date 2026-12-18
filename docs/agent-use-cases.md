@@ -212,7 +212,7 @@ Claude Code (Sonnet 5.5, headless) with organon v1.4.66:
 - When grep is available, agents never call organon (0 of 8 runs on
   mfhub): MCP tools are deferred behind ToolSearch, grep is already loaded.
 - With organon forced, every task was right but costlier: 4 tasks, 1.2–5.7×
-  the cost, 3.5–4× the turns. `get_impact` answered the dependency question
+  the cost, 2.5–4× the turns. `get_impact` answered the dependency question
   in one call; everything else became `search_files` → `get_file_content`
   loops: search returns paths only, file reads came in 17–32K-char chunks,
   `explain` added 17K of previews, and every call is a turn that re-sends the
