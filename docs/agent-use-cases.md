@@ -173,9 +173,13 @@ With `CARGO_TARGET_DIR` outside the repository, also set
   repository's own docs and task files quote the expected paths).
   `match: items` counts every string in the returned items (paths,
   matching lines, symbol bodies), unescaped.
-- A known bug is marked `xfail` with the PR that fixes it: it is reported but
-  does not fail the run, and the run fails once it passes, so the marker is
-  removed with the fix.
+- `.organonignore` leaves `bench/tasks/` out of the index: the tasks quote
+  their own queries and answers, and ranked second for them.
+- A known bug is marked `xfail` with the PR that fixes it, and
+  `xfail_checks` names the checks it fails (`errors`, `recall`, `chars`,
+  `time`). Those are reported as `known` and do not fail the run; any other
+  failing check is a `REGRESSION` and does. The run also fails once the task
+  passes, so the marker is removed with the fix.
 - CI: `.github/workflows/agent-bench.yml` runs both suites on PRs that touch
   `ai/`, `crates/` or the benchmark, and weekly; the tables go to the job
   summary. The thresholds are regression limits (about 1.5× the measured
@@ -192,8 +196,8 @@ Tokens here are characters / 4.
 | itsdangerous | U2–U5 pre-edit brief | 186, 18 ms, 1.00 (1 call) | 3, 118, 1.00 |
 | itsdangerous | U7 starting pack | 927, 12 ms, 1.00 | 1, 97, 1.00 |
 | organon | U2–U5 pre-edit brief for `ai/freshness.py` | 183, 22 ms, 1.00 | 3, 209, 1.00 |
-| organon | U1 natural-language search | 0 hits (xfail, #284) | 1, 15, 1.00 |
-| organon | U7 query with a hyphen | FTS5 error (xfail, #284) | 1, 144, 1.00 |
+| organon | U1 natural-language search | 0 hits (fixed by #284) | 1, 15, 1.00 |
+| organon | U7 query with a hyphen | FTS5 error (fixed by #284) | 1, 144, 1.00 |
 
 What it shows: organon wins where the answer needs the graph (transitive
 dependents, tests and commits in one call); `grep` is cheaper for a single
