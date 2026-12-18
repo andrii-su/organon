@@ -44,6 +44,10 @@ Independent, each from `main`:
 - #276 fix(search): a scoped vector search filtered the global nearest rows
   afterwards, so a small scope got fewer hits or none (5 of 10 for
   `crates/organon-core` on this repo); now a LanceDB prefilter.
+- #277 fix(search), stacked on #274: full-text queries containing `.`, `/`
+  or `-` (`graph.rs`, `config.toml`, `search-mode`) failed with an FTS5
+  syntax error, failing hybrid search too; words were AND-ed, so
+  natural-language queries found nothing. Now quoted words, OR-ed.
 
 Stacks (merge the base first; GitHub retargets the next PR to `main`):
 
@@ -124,7 +128,7 @@ repo-policy checks until their base merges. Their Rust tests were run locally
 
 ## Summary of the night
 
-- 27 PRs (#250–#276): 11 independent of each other, the rest in two stacks
+- 28 PRs (#250–#277): 11 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
@@ -140,7 +144,8 @@ repo-policy checks until their base merges. Their Rust tests were run locally
     0 → 21 (#262).
 - Search quality: full-text search ranked nothing (#274) and saw only the
   first 4,000 characters of each file (#275); scoped vector search lost hits
-  outside the global nearest rows (#276). All three fixed.
+  outside the global nearest rows (#276); queries with dots or dashes were
+  FTS5 syntax errors and multi-word queries matched nothing (#277). All fixed.
 - Change sources: the trait and engine, plus git, WebDAV/Nextcloud and S3
   adapters, all tested against local fakes (no network, no keys). Drive,
   Dropbox and OneDrive are planned in [sources.md](sources.md).
