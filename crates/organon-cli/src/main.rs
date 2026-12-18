@@ -19,6 +19,7 @@ mod queries;
 mod query_cmd;
 mod search;
 mod search_cmds;
+mod source_cmd;
 mod watch;
 mod workspace_cmd;
 
@@ -208,6 +209,7 @@ fn main() -> Result<()> {
         Cmd::Impact { path, depth, json } => graph_cmds::cmd_impact(&path, depth, json, &db_path),
         Cmd::Duplicates { json } => graph_cmds::cmd_duplicates(json, &db_path),
         Cmd::Health { path, json } => health::cmd_health(path.as_deref(), json, &db_path, &config),
+        Cmd::Source { action } => source_cmd::cmd_source(action),
         Cmd::Doctor => health::cmd_doctor(&db_path, &config),
         Cmd::RelatedTests { paths, limit, json } => {
             agent::cmd_related_tests(&paths, limit, json, &db_path)

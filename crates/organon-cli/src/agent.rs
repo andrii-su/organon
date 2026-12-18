@@ -101,7 +101,7 @@ pub(crate) fn cmd_plan(
 
     // FTS search to find candidate files related to the task description
     let mut candidate_files = graph
-        .fts_search(task, limit)
+        .fts_search(task, None, limit)
         .unwrap_or_default()
         .into_iter()
         .map(|(path, score)| PlanSearchHit { path, score })

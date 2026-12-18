@@ -64,8 +64,7 @@ Independent, each from `main`:
 - #280 ci: `timeout-minutes` on the CI jobs, so a hang fails in minutes
   instead of holding a runner for up to 6 hours (the #266 hang ran 67 min).
 
-Stacks (merge the base first, then change the next PR's base to `main`:
-`delete_branch_on_merge` is off, so GitHub does not retarget it):
+Stacks (historical; see "State of `main`" below for where each landed):
 
 - #255 refactor: related-test discovery into `organon-core`
   - #256 feat(mcp): `prepare_edit` (impact, uses, tests, commits in one call;
@@ -104,66 +103,93 @@ CI (`ci.yml`) runs only on PRs to `main`, so stacked PRs show only the
 repo-policy checks until their base merges. Their Rust tests were run locally
 (`cargo test`, clippy, fmt); see each PR.
 
-### Merge queue (2026-12-18)
+### State of `main` (2026-12-18, after the merges)
 
-#250, #249 and #280 are merged; #281 was closed as a duplicate of #249.
-Merge the rest in this order:
+Checked with `git merge-base --is-ancestor <PR head> origin/main` for every
+PR. Stacked PRs merged into their base branch *after* that base had merged
+never reached `main`; GitHub still shows them as merged. Their changes were
+moved to one fresh PR per topic: #283 (related tests), #284 (search),
+#285 (sources). #275 and #279 are closed as moved to #284.
 
-1. On `main`: #263, #252, #253, #254, #262, #264, #266, #267, #271, #272,
-   #273, #274, #277 (base #274), #275, #276, #278, #279.
-2. Stack: #255, then #256 and #257.
-3. Sources stack: #258, #270, #259, #260, #269, #261, #265, #268.
-4. #251 (docs) last.
+| PR | Title | In `main` |
+|---|---|---|
+| #250 | test: lift time budget in the binary-starvation refresh test | yes |
+| #251 | docs: agent use cases, cost metrics and baseline | yes |
+| #252 | perf(mcp): reuse one Python bridge worker per session | yes |
+| #253 | perf(indexer): batch embeddings and compact the vector store | yes |
+| #254 | feat(mcp): line windows for get_file_content | yes |
+| #255 | refactor: move related-test discovery into organon-core | yes |
+| #256 | feat(mcp): prepare_edit tool for the pre-edit questions | yes |
+| #257 | fix(related-tests): same area means the same package, not a shared prefix | no → moved to #283 |
+| #258 | feat(sources): change-source trait and mirror sync engine | yes |
+| #259 | feat(sources): git adapter | no → moved to #285 |
+| #260 | feat(sources): WebDAV and Nextcloud adapter over curl | no → moved to #285 |
+| #261 | feat(cli): [[sources]] config and organon source list\|sync | no → moved to #285 |
+| #262 | fix(relations): resolve Rust use paths and pub mod declarations | yes |
+| #263 | chore(core): drop unused tokio, chrono and env_logger dependencies | yes |
+| #264 | perf(mcp): compact build_context relations and history | yes |
+| #265 | feat(watch): sync sources with sync_interval_secs while watching | no → moved to #285 |
+| #266 | perf(watch): skip the startup scan for roots that reconcile cleanly | yes |
+| #267 | feat(mcp): paginate get_impact entries | yes |
+| #268 | feat(sources): S3-compatible adapter | no → moved to #285 |
+| #269 | perf(sources): stop a WebDAV sync early when the Nextcloud root is unchanged | no → moved to #285 |
+| #270 | fix(sources): never index sync temp files, so updates keep file identity | no → moved to #285 |
+| #271 | fix(ignore): ignore files inside directories matched by .organonignore | yes |
+| #272 | perf(scan): write scanned files in batched transactions | yes |
+| #273 | feat(mcp): query_history_events since a time, with a stable cursor | yes |
+| #274 | fix(search): rank full-text hits by bm25 instead of scoring all 1.0 | yes |
+| #275 | fix(index): full-text search covers whole files, not the first 4000 chars | no → moved to #284 |
+| #276 | fix(search): filter vector search by scope before ranking, not after | yes |
+| #277 | fix(search): full-text queries with dots or dashes failed; match any word | no → moved to #284 |
+| #278 | feat(mcp): accept paths relative to the session scope | yes |
+| #279 | fix(duplicates): leave empty files out of duplicate groups | no → moved to #284 |
+| #280 | ci: time out hung CI jobs | yes |
+| #281 | ci(dependabot): stop proposing new Python minors for the Docker image | no: closed, duplicate of #249 |
 
-Each PR was mergeable alone, but 13 conflicted with PRs earlier in the
-queue. Those earlier branches were merged into the later ones and the
-conflicts resolved, with tests rerun:
+From now on PRs are not stacked: each starts from fresh `main`. A change
+that depends on an unmerged PR waits for it or joins it in one PR.
 
-- #254 ← #252; #262 ← #253; #267 ← #264; #273 ← #254;
-  #275 ← #253, #273, #277; #278 ← #254; #279 ← #275; #256 ← #254, #278 (#278 removed
-  `normalize_request_path`, which `prepare_edit` called; it now uses
-  `resolve_path` from #278);
-- #270 ← #271; #260 ← #259; #269 ← #260; #261 ← #269; #265 ← #261;
-  #268 ← #265.
+### Next (owner's list, 2026-12-18)
 
-Check: the whole queue merged onto `main` in order, with no conflicts;
-on that tree `cargo clippy -D warnings`, `cargo test` (except the local-only
-`python_root`), pytest (310), `tests/mcp_smoke.py` and
-`tests/organon_contract.py` all pass.
+1. Done: `main` brought to full state (#283, #284, #285).
+2. Rule: no stacked PRs (see CLAUDE.md).
+3. Releases: #287 (release only for PRs labelled `release`, or a manual
+   run; label created). Recommended over a daily schedule: no empty or
+   surprise releases, one click to release. Owner's choice.
+4. Dogfooding in Paseo: `docs/paseo.md` (#289) and homelab #385 (draft).
+   Organon side: #288 makes search fall back to full-text search when the
+   agent container has no Python layer. Order: merge #288, wait for its
+   image, bump the digest in homelab #385, then merge it.
+5. Agent benchmark: #290 (`tools/agent_bench.py`, `bench/tasks/`, workflow
+   `agent-bench.yml`). It found a bug on `main` (a hyphen in a
+   `build_context` query is an FTS5 error), fixed by #284; tracked as
+   `xfail` until then.
+6. Multi-agent: design #291 (`docs/multi-agent.md`), code #292
+   (`prepare_edit` lists other worktrees with uncommitted changes and
+   unmerged branches touching the file, as `elsewhere` plus a warning).
+7. From the earlier list: source authors/revisions in history; a token-file
+   helper, then Drive/Dropbox/OneDrive; WebDAV deltas and skipping
+   unchanged subtrees; an rclone check in CI. **Waiting for #285** (the
+   adapters they extend); by the no-stacks rule each starts from `main`
+   after it merges.
 
-Until the earlier PR is merged, a later PR's "Files changed" tab also
-shows the earlier PR's changes. Merging out of order merges those changes
-too.
+### Repository settings
 
-### Next
-
-1. Cold scan is done (#272); a release-build measurement is still open.
-2. Source authors/revisions in history, so `prepare_edit` can say who changed
-   a synced file.
-3. Drive / Dropbox / OneDrive adapters (plan in docs/sources.md): each needs
-   OAuth token refresh; a token-file helper shared by the three is the first
-   step. S3 with temporary STS credentials (session token header).
-4. WebDAV: skip unchanged subtrees (needs the previous listing in source
-   state); RFC 6578 deltas where the server supports them.
-5. S3 and WebDAV were checked by hand against real servers (`rclone serve
-   s3` / `rclone serve webdav`, see #268 and #260). A CI job could run the
-   same check: rclone is one static binary.
-
-Why these were not started tonight:
-
-- 2–4 change the sources API (`ChangePage`/`Change`) or build on it. The
-  sources PRs form a tree, not a chain: git, S3, the watcher and #269 sit on
-  different branches, and no branch contains them all. A change stacked on
-  one would break the siblings' struct literals and exhaustive matches when
-  they merge. Start after the sources stack is on `main`. Plan for 4: a
-  `ChangePage` list of unchanged directories that snapshot deletion leaves
-  alone, with collection ETags kept in the cursor, on Nextcloud only (plain
-  WebDAV servers do not propagate ETags to parent collections).
-- 1 needs a release build, too heavy for this pod; run it in CI.
-- 5 downloads a binary in CI, which the supply-chain policy (Plumber) must
-  allow: see the question below.
+- 2026-12-18: the owner turned on `delete_branch_on_merge` in organon, mfhub
+  and melotheon, so a merged base branch is deleted and the PRs on it move to
+  `main`. Branches of PRs merged from now on disappear too, which cuts the
+  noise in `prepare_edit`'s `elsewhere` (#292); branches of closed (not
+  merged) PRs and of earlier merges stay until deleted by hand.
 
 ### Open questions (owner)
+
+- Merge order that avoids rework: #284 (search fix) before #290 (benchmark,
+  then drop its two `xfail` lines); #288 before homelab #385 (image digest);
+  #291 and #292 together; #285 unblocks item 7.
+
+- After #284 merges, the agent benchmark (#290) reports XPASS on two
+  organon tasks and fails until their `xfail` lines are removed; whichever
+  of the two merges second, I will update it (or do it in a follow-up PR).
 
 - Run the rclone S3/WebDAV checks in CI (item 5)? It downloads the rclone
   binary at run time, which Plumber may flag like `dtolnay/rust-toolchain`.
@@ -224,3 +250,26 @@ Why these were not started tonight:
   (rclone, on localhost). Not verified here: release-build timings, and Rust
   CI on the stacked PRs until their bases merge.
 
+
+### Second part of the night (owner's list 1–7)
+
+- `main` brought to full state: nine merged-but-lost stacked PRs moved into
+  #283 (tests), #284 (search), #285 (sources); the table above says where
+  each PR went. No stacks since; `delete_branch_on_merge` is now on.
+- #287: releases only for PRs labelled `release` (or a manual run); the
+  label exists. Recommended over a daily release.
+- #288 + #289 + homelab #385 (draft): organon as the MCP server in the Paseo
+  pod, with an init container for the binary, a watcher and an indexer
+  sidecar with their own memory limits, a shared watch-root config, and
+  full-text search when the agent container has no Python.
+- #290: agent benchmark (organon vs grep on U1–U8, this repo and
+  itsdangerous), green in CI; it found a hyphen-in-query FTS5 error on
+  `main` (fixed by #284, tracked as `xfail`).
+- #291 + #292: `prepare_edit` warns when the file is changed in another
+  worktree or on an unmerged branch (~50 ms per call, no network, never
+  touches other worktrees' index locks).
+- Waiting on merges: item 7 (source authors/revisions, Drive/Dropbox/
+  OneDrive, WebDAV deltas, rclone in CI) starts after #285; the merge order
+  is under "Open questions".
+- Environment: the Stop hook cannot find `cargo` (the toolchain is only on
+  PATH after `source /workspace/rust/env.sh`); pre-commit passes with it.
