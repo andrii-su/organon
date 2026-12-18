@@ -111,17 +111,26 @@ pub struct SyncStatus {
 pub struct SyncEngine {
     mirror: PathBuf,
     state: State,
+    /// The mirror's file system folds case (macOS, Windows): `A.md` and
+    /// `a.md` are one file there.
+    case_insensitive: bool,
+    /// Held while the engine lives: one sync per state at a time.
+    _lock: std::fs::File,
 }
 
 impl SyncEngine {
     /// `mirror` receives the files; `state_db` keeps the cursor and the
-    /// object map between runs (one per source).
+    /// object map between runs (one per source). Fails while another engine
+    /// (a watch thread, `organon source sync`) has the same state open.
     pub fn open(mirror: &Path, state_db: &Path) -> Result<Self> {
         std::fs::create_dir_all(mirror)
             .with_context(|| format!("creating mirror {}", mirror.display()))?;
+        let lock = lock_state(state_db)?;
         Ok(Self {
             mirror: mirror.to_path_buf(),
             state: State::open(state_db)?,
+            case_insensitive: folds_case(mirror),
+            _lock: lock,
         })
     }
 
@@ -335,7 +344,17 @@ impl SyncEngine {
             ));
             return Ok(Applied::Done);
         }
-        if let Some(owner) = self.state.by_path(&object.path)? {
+        let same_file = if self.case_insensitive {
+            self.state.by_path_ignoring_case(&object.path)?
+        } else {
+            None
+        };
+        for owner in self
+            .state
+            .by_path(&object.path)?
+            .into_iter()
+            .chain(same_file)
+        {
             if owner.key != object.key && known.as_ref().map(|k| &k.key) != Some(&owner.key) {
                 return Ok(Applied::PathTaken);
             }
@@ -551,6 +570,71 @@ fn ensure_parent(path: &Path) -> Result<()> {
 
 /// Write via a temporary file in the same directory, so readers (the
 /// watcher, the indexer) never see a half-written file.
+/// Lock `state.lock` next to `state_db`, failing (not waiting) when another
+/// sync holds it: the caller reports it and the next tick tries again.
+fn lock_state(state_db: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = state_db.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path = state_db.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "another sync of this source is running (lock {}); try again when it ends",
+            path.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(anyhow::Error::new(e).context(format!("locking {}", path.display())))
+        }
+    }
+}
+
+/// Whether `dir`'s file system folds case: its own name in another case
+/// names the same directory. Names without letters count as case-sensitive.
+fn folds_case(dir: &Path) -> bool {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let flipped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if flipped == name {
+        return false;
+    }
+    match (
+        std::fs::metadata(dir),
+        std::fs::metadata(parent.join(&flipped)),
+    ) {
+        (Ok(a), Ok(b)) => same_file(&a, &b),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true // both names exist: on Windows that means the file system folds case
+}
+
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -894,6 +978,60 @@ mod tests {
         snapshot_of(&mut src, &keys[..1], "c2");
         let r = fx.sync(&mut src);
         assert_eq!((r.deleted, r.held_deletes), (2, 0), "{r:?}");
+    }
+
+    #[test]
+    fn one_sync_per_state_at_a_time() {
+        let fx = Fx::new();
+        let second = SyncEngine::open(
+            &fx.dir.path().join("mirror"),
+            &fx.dir.path().join("state.db"),
+        );
+        let err = second.err().expect("the state is locked").to_string();
+        assert!(
+            err.contains("another sync of this source is running"),
+            "{err}"
+        );
+        let Fx { dir, engine, .. } = fx;
+        drop(engine);
+        assert!(SyncEngine::open(&dir.path().join("mirror"), &dir.path().join("state.db")).is_ok());
+    }
+
+    #[test]
+    fn names_differing_only_in_case_share_a_file_on_case_insensitive_mirrors() {
+        let mut fx = Fx::new();
+        assert!(!fx.engine.case_insensitive, "tmp is case-sensitive here");
+        fx.engine.case_insensitive = true;
+        let mut src = Fake::default();
+        let upper = src.blob("k1", "v1", "upper");
+        let mut lower = src.blob("k2", "v1", "lower");
+        lower.path = "notes/readme.md".into();
+        let mut upper = upper;
+        upper.path = "notes/README.md".into();
+        src.page(
+            vec![Change::Upsert(upper), Change::Upsert(lower)],
+            "c1",
+            false,
+            true,
+        );
+        let r = fx.sync(&mut src);
+        assert_eq!(r.created, 1, "{r:?}");
+        assert!(
+            r.skipped[0].starts_with("notes/readme.md: path already used"),
+            "{r:?}"
+        );
+        assert_eq!(fx.read("notes/README.md").as_deref(), Some("upper"));
+    }
+
+    #[test]
+    fn folds_case_compares_the_directory_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirror = dir.path().join("files");
+        std::fs::create_dir(&mirror).unwrap();
+        // A separate FILES directory on a case-sensitive file system.
+        std::fs::create_dir(dir.path().join("FILES")).unwrap();
+        assert!(!folds_case(&mirror));
+        assert!(!folds_case(&dir.path().join("123")));
     }
 
     #[test]

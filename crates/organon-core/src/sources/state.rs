@@ -124,6 +124,20 @@ impl State {
             .optional()?)
     }
 
+    /// The object at a path equal to `path` ignoring ASCII case, other than
+    /// `path` itself: on a case-insensitive mirror both are one file.
+    pub fn by_path_ignoring_case(&self, path: &str) -> Result<Option<Tracked>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT key, path, version, content_hash FROM objects
+                 WHERE path = ?1 COLLATE NOCASE AND path != ?1 LIMIT 1",
+                params![path],
+                row_to_tracked,
+            )
+            .optional()?)
+    }
+
     /// Store `t` and drop the row of `retire` (the key `t` replaces) in one
     /// transaction, so a failed write never loses the old row.
     pub fn replace(&self, retire: Option<&str>, t: &Tracked) -> Result<()> {
