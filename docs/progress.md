@@ -52,9 +52,19 @@ Stacks (merge the base first; GitHub retargets the next PR to `main`):
       - #268 feat(sources): S3-compatible adapter (SigV4 via curl); the
         engine skips single bad objects in full listings (from review)
 
-Independent review: a read-only reviewer agent checked #262, #266 and #268;
-each found real bugs, fixed in a second commit on the same PR (see each PR's
-"Review fixes" section). #252 and #258/#259 are under review.
+Independent review: a read-only reviewer agent checked #252, #258, #259,
+#262, #266 and #268. Each found real bugs; they are fixed in a later commit on
+the same PR (see each PR's "Review fixes" section). Highlights:
+
+- #259: a remote named `--upload-pack=…` ran as a `git fetch` option (fixed
+  with `--` / `--end-of-options`); a directory replaced by a file failed.
+- #258: a failed fetch during a rename dropped the state row; conflict copies
+  were made before the fetch, so retries stacked them.
+- #252: a timeout re-ran the request with no limit; a killed `uv` left Python
+  running.
+
+After the fixes, the updated bases were merged into every stacked branch
+(merge commits, no force pushes), and the tests were run on each.
 
 CI (`ci.yml`) runs only on PRs to `main`, so stacked PRs show only the
 repo-policy checks until their base merges. Their Rust tests were run locally
@@ -94,3 +104,29 @@ repo-policy checks until their base merges. Their Rust tests were run locally
   `CARGO_INCREMENTAL=0`: the target dir stays ~0.7 GB instead of filling the
   10 GB volume; linker crashes (SIGABRT) were the volume running full.
 - Benchmark workspace: `/workspace/organon-bench` (indexed repo copy).
+  Run MCP sessions against it with `ORGANON_HOME=/workspace/organon-bench/home`
+  and `ORGANON_PYTHON_PROJECT=<worktree>`; the MCP search tool is
+  `search_files`.
+
+## Summary of the night
+
+- 22 PRs (#250–#271): 11 independent of each other, the rest in two stacks
+  (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
+  watcher). Each says what, why and how it was verified, with before and
+  after numbers.
+- Agent use cases and token costs are measured and documented
+  ([agent-use-cases.md](agent-use-cases.md)), with `tools/mcp_cost.py` to
+  repeat the measurement.
+- Biggest wins:
+  - hybrid search 6.5 s → 0.8 s per call (#252);
+  - vector query 517 → 24 ms (#253);
+  - warm watcher start 20 s → 0.9 s (#266);
+  - `build_context` −30% bytes (#264);
+  - the Rust relation graph went from empty to useful: graph.rs dependents
+    0 → 21 (#262).
+- Change sources: the trait and engine, plus git, WebDAV/Nextcloud and S3
+  adapters, all tested against local fakes (no network, no keys). Drive,
+  Dropbox and OneDrive are planned in [sources.md](sources.md).
+- Not verified here: the S3 signature against a real server (curl computes
+  it), and Rust CI on the stacked PRs until their bases merge.
+
