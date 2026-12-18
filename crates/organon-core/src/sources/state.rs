@@ -82,12 +82,19 @@ impl State {
             .optional()?)
     }
 
-    pub fn put(&self, t: &Tracked) -> Result<()> {
-        self.conn.execute(
+    /// Store `t` and drop the row of `retire` (the key `t` replaces) in one
+    /// transaction, so a failed write never loses the old row.
+    pub fn replace(&self, retire: Option<&str>, t: &Tracked) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(old) = retire.filter(|k| *k != t.key) {
+            tx.execute("DELETE FROM objects WHERE key = ?1", params![old])?;
+        }
+        tx.execute(
             "INSERT INTO objects (key, path, version, content_hash) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(key) DO UPDATE SET path = ?2, version = ?3, content_hash = ?4",
             params![t.key, t.path, t.version, t.content_hash],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
