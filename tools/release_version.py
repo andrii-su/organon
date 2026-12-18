@@ -124,6 +124,16 @@ def merged_pr_for_commit(pulls: list[dict], sha: str) -> int | None:
     return None
 
 
+def pr_has_label(pulls: list[dict], sha: str, label: str) -> bool:
+    """Whether the merged main pull request for ``sha`` carries ``label``."""
+    number = merged_pr_for_commit(pulls, sha)
+    return any(
+        pull.get("number") == number
+        and any(item.get("name") == label for item in pull.get("labels", []))
+        for pull in pulls
+    )
+
+
 def ci_state_for_commit(runs: list[dict], sha: str) -> str:
     """Return pending, success, or failure for the main-push CI run."""
     for run in runs:
@@ -163,6 +173,9 @@ def main() -> int:
     apply.add_argument("version")
     merged = sub.add_parser("merged-pr")
     merged.add_argument("--sha", required=True)
+    labelled = sub.add_parser("has-label")
+    labelled.add_argument("--sha", required=True)
+    labelled.add_argument("--label", required=True)
     ci = sub.add_parser("ci-state")
     ci.add_argument("--sha", required=True)
     existing = sub.add_parser("find-tag")
@@ -182,6 +195,8 @@ def main() -> int:
         elif args.command == "merged-pr":
             number = merged_pr_for_commit(json.load(sys.stdin), args.sha)
             print(number if number is not None else "")
+        elif args.command == "has-label":
+            print("yes" if pr_has_label(json.load(sys.stdin), args.sha, args.label) else "no")
         elif args.command == "ci-state":
             print(ci_state_for_commit(json.load(sys.stdin)["workflow_runs"], args.sha))
         elif args.command == "find-tag":

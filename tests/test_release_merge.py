@@ -58,8 +58,10 @@ def stub_tools(tmp_path: Path) -> Path:
         "import json, os, sys\n"
         "args = sys.argv[1:]\n"
         "if args[0] == 'api' and '/pulls' in args[1]:\n"
+        "  labels = [{'name': n} for n in os.environ.get('FAKE_LABELS', 'release').split(',') if n]\n"
         "  print(json.dumps([{'number': 7, 'merged_at': '2026-11-08T00:00:00Z', "
-        "'merge_commit_sha': os.environ['GITHUB_SHA'], 'base': {'ref': 'main'}}] "
+        "'merge_commit_sha': os.environ['GITHUB_SHA'], 'base': {'ref': 'main'}, "
+        "'labels': labels}] "
         "if os.environ.get('FAKE_PR', 'yes') == 'yes' else []))\n"
         "elif args[0] == 'api' and '/runs?' in args[1]:\n"
         "  print(json.dumps({'workflow_runs': [{'head_sha': os.environ['GITHUB_SHA'], "
@@ -160,3 +162,19 @@ def test_next_merge_increments_patch_from_previous_tag(release_repo):
     assert git(root, "rev-parse", "v1.4.1^{commit}^") == second_sha
     for name in ("Cargo.toml", "Cargo.lock", "pyproject.toml", "uv.lock"):
         assert 'version = "1.4.1"' in git(root, "show", f"v1.4.1:{name}")
+
+
+def test_release_merge_skips_a_pr_without_the_release_label(release_repo):
+    root, tmp_path, sha = release_repo
+    skipped = run_release(root, tmp_path, sha, FAKE_LABELS="docs")
+    assert skipped.returncode == 0, skipped.stderr
+    assert "not labelled 'release'" in skipped.stdout
+    assert git(root, "tag", "--list", "v*") == "v1.3.0"
+    assert not (tmp_path / "dispatch.log").exists()
+
+
+def test_a_manual_release_needs_no_label(release_repo):
+    root, tmp_path, sha = release_repo
+    forced = run_release(root, tmp_path, sha, FAKE_LABELS="", RELEASE_FORCE="1")
+    assert forced.returncode == 0, forced.stderr
+    assert git(root, "tag", "--list", "v*").splitlines() == ["v1.3.0", "v1.4.0"]

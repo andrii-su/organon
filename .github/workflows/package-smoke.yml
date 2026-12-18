@@ -6,6 +6,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Release main now (no `release` label needed)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -212,7 +217,12 @@ jobs:
 
   release-merge:
     name: Release merged pull request
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Merges release only when the PR is labelled `release`
+    # (tools/release_merge.sh); a manual run with `release` set releases main.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.release))
     needs: [docker-mcp, installed-binary, setup-script, release-artifacts]
     runs-on: ubuntu-latest
     permissions:
@@ -233,4 +243,5 @@ jobs:
       - name: Tag and dispatch release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
         run: bash tools/release_merge.sh

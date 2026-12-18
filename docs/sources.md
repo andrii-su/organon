@@ -24,6 +24,19 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
   rules as local files.
 - **State** (`state.db` per source): the cursor, and for each remote key the
   mirrored path, version and SHA-256 of the bytes written.
+- **Revisions.** Each version written to the mirror is also logged (the 50
+  newest per key): content hash, source revision and author where the source
+  reports them, and the sync time. Git: the newest commit touching the file
+  in the synced range (at most 5,000 commits back), with merges credited
+  only for files they changed relative to every parent (conflict
+  resolutions), and the commit time. Author names are cut to 100 characters
+  without control characters; they are remote text, not instructions.
+  Files mirrored before revisions were logged get one entry on their next
+  listing (a full listing, or a delta that touches them). History events store the hash of the file they saw, so MCP
+  `get_history` marks each event in a mirror with `source_revision` and
+  `source_author`, and `prepare_edit` adds `source` and a warning that a sync
+  replaces local edits. WebDAV and S3 list no author, so their entries carry
+  only the version and times.
 - **Identity.** The remote key (Drive file id, Graph item id, `oc:fileid`, S3
   key, git path) is the identity. When a key shows up at a new path, the
   engine moves the mirrored file instead of deleting and re-creating it; the
@@ -79,6 +92,7 @@ user = "me"
 password_env = "ORGANON_NOTES_PASSWORD"   # app password, read from the environment
 # mirror = "/abs/path"       # default ~/.organon/sources/<name>/files
 sync_interval_secs = 300     # optional (at least 60): `organon watch` keeps it in sync
+# max_delete_percent = 50    # default 50; see "Mass-delete guard" below
 
 [[sources]]
 name = "reports"
@@ -88,18 +102,39 @@ prefix = "reports/"          # optional
 region = "eu-central-1"      # default us-east-1; "auto" for Cloudflare R2
 access_key_env = "ORGANON_S3_KEY_ID"
 secret_key_env = "ORGANON_S3_SECRET"
+
+[[sources]]
+name = "dropbox"
+kind = "dropbox"
+path = "/Notes"              # default: the whole Dropbox
+token_file = "/run/secrets/dropbox-token"   # re-read on every request
+# token_env = "ORGANON_DROPBOX_TOKEN"       # or a fixed token
 ```
 
 ```bash
 organon source list
 organon source sync            # all sources; or: organon source sync notes --json
+organon source status          # how the last sync of each source ended
 organon watch ~/.organon/sources/notes/files   # index a mirror like any directory
 ```
 
-WebDAV and S3 sources need `curl` on `PATH`; S3 needs a curl with
+**OAuth tokens (Dropbox; Drive and OneDrive next).** Organon runs no OAuth
+flow and stores no refresh token. `token_file` names a file holding the
+access token, or OAuth token JSON with an `access_token` field (the format
+`rclone config` writes); something else keeps it fresh, such as a cron job
+or a Kubernetes secret. The file is re-read before every request, and once
+more when the provider rejects the token as expired. `token_env` reads a
+fixed token once; Dropbox access tokens expire after a few hours, so it
+suits short runs only.
+
+WebDAV, S3 and Dropbox sources need `curl` on `PATH`; S3 needs a curl with
 `--aws-sigv4` (tested with 7.88; an older curl fails with an unknown-option
-error rather than sending the keys unsigned). A sync that fails for one source
-still syncs the others and exits non-zero.
+error rather than sending the keys unsigned). curl runs with `-q`, so
+`~/.curlrc` does not apply; set proxies with the usual `https_proxy`
+variables. A WebDAV source with a password must use `https://` (Basic auth
+over plain HTTP is readable on the network); only `localhost`, `127.x` and
+`[::1]` may use `http://`. Responses over 128 MiB are refused. A sync that
+fails for one source still syncs the others and exits non-zero.
 
 In a full listing (WebDAV, S3), an object that cannot be downloaded or written
 (an archived S3 object, a key denied by policy, a file where a directory must
@@ -107,6 +142,35 @@ go) is reported under `skipped` and retried next time; the rest is synced.
 Objects larger than 100 MiB are skipped. Credential and rate-limit errors
 stop the sync, as does any error in a delta (git), whose cursor must not move
 past a change that was not applied.
+
+One sync per source runs at a time: a sync holds `state.lock` next to the
+source's `state.db`, and a second one (`organon source sync` while a watcher
+syncs) fails at once with "another sync of this source is running" and can
+be retried. On a case-insensitive file system (macOS, Windows), objects whose
+paths differ only in ASCII case (`README.md`, `readme.md`) would share one
+file: the first is mirrored, the others are reported under `skipped`.
+
+### Mass-delete guard
+
+A full listing (WebDAV, S3) deletes mirrored files whose objects it no longer
+lists. A wrong `prefix`, an emptied bucket or a proxy that changes the URL
+path would make that every file, so the sync holds the deletes back when:
+
+- the listing has no objects at all while the mirror has files, or
+- the mirror has at least 10 files and more than `max_delete_percent` of them
+  (default 50) would go.
+
+Everything else in the sync is applied. The held deletes are logged, shown by
+`organon source sync` and `organon source status` (`held_deletes` and
+`held_reason` in `--json`). Such a sync keeps its old cursor, so the next one
+lists everything again and holds them again. When the deletes are real, apply
+them once with `organon source sync <name> --allow-mass-delete`.
+`organon source status` also shows a sync that failed, setup errors such as a
+missing secret included.
+
+WebDAV hrefs are compared with the configured `url` after percent-decoding and
+Unicode NFC, so `%C3%A9`, `%c3%a9`, `é` and `e` plus a combining accent are the
+same path; file names keep the server's spelling.
 
 With `sync_interval_secs`, `organon watch` syncs the source itself: once
 before its initial scan, then every interval. It only syncs sources whose
@@ -122,7 +186,7 @@ and retried on the next tick.
 | WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | `WebDavSource` (snapshot walk) |
 | S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | `S3Source` (snapshot listing, SigV4 via curl) |
 | Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
-| Dropbox | `list_folder` + `list_folder/continue`, `longpoll` for push | cursor | `rev` / `content_hash` | path (`id:` for stable id) | plan |
+| Dropbox | `list_folder` (recursive) + `list_folder/continue`, `longpoll` for push | cursor | `rev` | `path_lower` | `DropboxSource` (deltas via cursor) |
 | OneDrive / SharePoint | Graph `delta` | `@odata.deltaLink` | `cTag` / `eTag` | item id | plan |
 | Network shares (SMB, NFS) | mounted: the normal watcher; inotify may miss remote writes, so rely on `[watch].reconcile_interval_secs` | — | mtime + size | path | works today via mount |
 
@@ -187,6 +251,21 @@ Notes per provider, from their docs:
   false; an expired cursor returns 409 `reset`. `get_latest_cursor` starts
   without a full listing; `list_folder/longpoll` waits for changes.
   ([detecting changes](https://docs.dropboxapi.com/dropbox-api/docs/detecting-changes))
+  `DropboxSource` lists the folder recursively once, then follows the cursor
+  (only changes). Keys are `path_lower`: a deleted entry does not say
+  whether it was a file or a folder, so it removes that key and every key
+  below it (`Change::DeleteTree`); a rename arrives as a delete and a new
+  file and is downloaded again. Deletes are applied before the other
+  changes of a page. Files are fetched with `files/download` and path
+  `rev:<rev>`, so the bytes match the listed version. A revision gone since
+  the listing falls back to the current file at its path (a later page
+  lists its new revision); a file deleted meanwhile is dropped and listed
+  under `skipped` (`SourceError::Gone`), so a delta never fails on it
+  forever. 409 `reset`, and a 409 `path` error on `continue` (the mirrored
+  folder was deleted or moved), take a full listing; 401, 403 and 429 map
+  to auth and rate-limit errors. Paths are lowercased per character, as
+  Dropbox does, and the `Dropbox-API-Arg` header escapes non-ASCII. Not checked against
+  the real API yet (no account here); the tests use a fake transport.
 - **OneDrive / SharePoint.** Follow `@odata.nextLink` to the final
   `@odata.deltaLink`; deleted items carry a `deleted` facet; a stale token
   returns 410. Items may repeat (the last one wins) and paths may be missing,
@@ -203,10 +282,12 @@ Notes per provider, from their docs:
    skip unchanged subtrees (needs the previous listing); RFC 6578 deltas.
 4. `[[sources]]` config and `organon source sync <name>` (done);
    `organon watch` syncs sources with `sync_interval_secs` (done).
-5. Change history from sources: record the remote author and commit/revision
-   with each event, so `prepare_edit` can say who changed a synced file.
-6. S3-compatible adapter (done). Drive, Dropbox and OneDrive adapters behind
-   the same trait, each with a fake HTTP server in tests and no real keys.
+5. Change history from sources: the remote author and commit/revision of
+   each synced version, matched to history events by content hash (done for
+   git; WebDAV and S3 report no author; Dropbox next, with `rev`).
+6. S3-compatible adapter (done). Dropbox adapter and the token file shared
+   by OAuth sources (done). Drive and OneDrive next; OneDrive's delta omits
+   item paths, so it must keep a folder map between syncs.
 
 Open question for the owner: should agent writes to a mirror ever be pushed
 back to the source? This design is read-only (the source wins) because a

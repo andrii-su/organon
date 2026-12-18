@@ -1,0 +1,4 @@
+# Organon indexes its own repository in CI (agent-bench.yml) and when
+# dogfooding. The benchmark tasks quote the queries and the expected
+# answers, so they would match themselves.
+bench/tasks/

@@ -10,9 +10,10 @@ use std::path::Path;
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
-/// Default cap on returned characters (~5k tokens, half of the size at which
-/// Claude Code starts warning about MCP output).
-pub const DEFAULT_MAX_CHARS: usize = 20_000;
+/// Default cap on returned characters (~1.5k tokens). Agents that read
+/// whole files by default paid 17-32K chars per read in live runs; a
+/// truncated window says how to get the rest (see [`FileContent::hint`]).
+pub const DEFAULT_MAX_CHARS: usize = 6_000;
 /// Hard cap, whatever the caller asks for.
 pub const MAX_MAX_CHARS: usize = 100_000;
 /// Bytes sniffed for a NUL to tell binary files (PDF, images) from text.
@@ -60,6 +61,9 @@ pub struct FileContent {
     /// Pass as `start_line` to read on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_start_line: Option<usize>,
+    /// How to get the rest of a truncated window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Read a window from a text stream; `None` when it is not UTF-8 text.
@@ -116,6 +120,12 @@ pub fn window_from_reader(
         end_line: last,
         total_lines: total,
         truncated: next_start_line.is_some(),
+        hint: next_start_line.map(|next| {
+            format!(
+                "cut at {max_chars} chars: read on with start_line={next}, ask for a line range \
+                 or one function or class (`symbol`), or raise max_chars (up to {MAX_MAX_CHARS})"
+            )
+        }),
         next_start_line,
     })
 }
@@ -176,7 +186,7 @@ mod tests {
         assert_eq!(w.content, "l3\nl4\n");
         assert_eq!((w.start_line, w.end_line, w.total_lines), (3, 4, 10));
         // Lines after the requested range are not "truncated".
-        assert!(!w.truncated);
+        assert!(!w.truncated && w.hint.is_none());
     }
 
     #[test]
@@ -188,6 +198,11 @@ mod tests {
         let w = window(TEN, req);
         assert_eq!(w.content, "l1\nl2\nl3\n");
         assert!(w.truncated);
+        let hint = w.hint.as_deref().unwrap();
+        assert!(
+            hint.contains("start_line=4") && hint.contains("symbol"),
+            "{hint}"
+        );
         assert_eq!(w.next_start_line, Some(4));
         let next = window(
             TEN,
