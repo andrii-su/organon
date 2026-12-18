@@ -69,7 +69,9 @@ Notes for agents working on this repo. Keep them short and current.
   `package-smoke.yml` runs `tools/release_merge.sh`, which skips unlabelled
   PRs, waits for CI and security to pass, then tags `vX.Y.Z` and dispatches
   Release and Docker. A manual "Package smoke" run with `release` checked
-  releases `main` without the label.
+  releases `main` without the label. The label is read when that job starts
+  (minutes after the merge, once the smoke jobs pass): a label added later
+  does nothing, so release with the manual run instead.
   Checkouts use `persist-credentials: false`, so any `git push` in a job must
   authenticate on its own (see the tag push in `release_merge.sh`).
 - SQLite FTS5: `bm25()` is negative (more negative = better match), and bare
