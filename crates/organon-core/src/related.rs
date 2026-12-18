@@ -131,12 +131,19 @@ fn path_contains_stem(path: &str, stem: &str) -> bool {
         || path.contains(&format!("{stem}.spec"))
 }
 
+/// True when `test` lives under the source file's directory or its parent
+/// (`src/x.rs` and `tests/x_test.rs` of one crate or package).
+///
+/// Comparing leading path components instead matched every pair of files
+/// under a shared absolute prefix such as `/home/me/code/repo`.
 fn same_package_area(source: &str, test: &str) -> bool {
-    let source_parts = source.split('/').collect::<Vec<_>>();
-    let test_parts = test.split('/').collect::<Vec<_>>();
-    source_parts.iter().take(4).any(|part| {
-        !part.is_empty() && test_parts.iter().take(6).any(|candidate| candidate == part)
-    })
+    let test = Path::new(test);
+    Path::new(source)
+        .ancestors()
+        .skip(1) // the file itself
+        .take(2)
+        .filter(|dir| dir.components().count() > 1) // never the filesystem root
+        .any(|dir| test.starts_with(dir))
 }
 
 #[cfg(test)]
@@ -154,6 +161,28 @@ mod tests {
         assert!(!is_likely_test_path("/repo/src/foo.rs"));
         assert!(path_contains_stem("/repo/tests/foo_test.rs", "foo"));
         assert!(path_contains_stem("/repo/tests/test_foo.py", "foo"));
+    }
+
+    #[test]
+    fn same_area_means_the_same_package_not_a_shared_prefix() {
+        let src = "/home/me/code/repo/crates/core/src/graph.rs";
+        assert!(same_package_area(
+            src,
+            "/home/me/code/repo/crates/core/tests/graph_tests.rs"
+        ));
+        assert!(same_package_area(
+            src,
+            "/home/me/code/repo/crates/core/src/graph_test.rs"
+        ));
+        assert!(!same_package_area(
+            src,
+            "/home/me/code/repo/crates/cli/tests/cli.rs"
+        ));
+        assert!(!same_package_area(
+            src,
+            "/home/me/code/repo/tests/test_indexer.py"
+        ));
+        assert!(!same_package_area("/a.rs", "/tests/a_test.rs"));
     }
 
     #[test]
