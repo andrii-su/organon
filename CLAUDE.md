@@ -84,4 +84,6 @@ Notes for agents working on this repo. Keep them short and current.
 - Checking a source adapter against a real server: `rclone serve s3` and
   `rclone serve webdav` (one static binary from downloads.rclone.org; MinIO
   no longer ships binaries). Pass `--dir-cache-time 0s`, or listings are
-  cached for 5 minutes. Steps in docs/sources.md (S3 notes).
+  cached for 5 minutes. Steps in docs/sources.md (S3 notes). The same check
+  runs in CI (`sources-rclone.yml`); locally: `uv run --no-project python
+  tests/rclone_sources.py <organon> <rclone>`.
