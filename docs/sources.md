@@ -38,8 +38,19 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
   whose hash differs from what the engine wrote is copied to
   `<name>.conflict-<unix time>` before the remote version replaces it, and is
   left in place (not deleted) when the remote object is deleted. Every case is
-  listed in `SyncReport.conflicts`. Two objects claiming one path, and unsafe
-  paths (absolute, `..`), are skipped and listed in `SyncReport.skipped`.
+  listed in `SyncReport.conflicts`. The remote version is downloaded before
+  any copy is made, so a failed download leaves no copy behind, and a local
+  file that already holds the new content is no conflict. Unsafe paths
+  (absolute, `..`) are skipped and listed in `SyncReport.skipped`.
+- **Path clashes.** A change whose path another object still holds is retried
+  at the end of the sync, after the deletes and moves that may free it.
+  Still taken then (two objects claiming one path, or two objects swapping
+  paths), it is skipped and listed in `SyncReport.skipped`; the next sync
+  tries again.
+- **Known limits.** On a case-insensitive filesystem (macOS, Windows) two
+  remote paths that differ only in case land on one file; the later write
+  wins and both keys point at it. Mirrored files are written without exec
+  bits or symlinks: the mirror is for reading and indexing, not running.
 - **Rate limits.** `SourceError::RateLimited { retry_after }` is retried up to
   5 times per call, waiting `Retry-After` or exponential backoff, capped at
   60 s. Giving up leaves the old cursor, so the next run resumes.
