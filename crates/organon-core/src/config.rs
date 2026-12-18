@@ -166,6 +166,23 @@ impl Default for ServerConfig {
     }
 }
 
+/// Settings for agents working side by side (docs/multi-agent.md).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    /// `prepare_edit` lists other worktrees and branches changing the file,
+    /// looking at commits from the last this many days; 0 turns it off.
+    pub elsewhere_window_days: u32,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            elsewhere_window_days: 14,
+        }
+    }
+}
+
 // ── root config ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,6 +194,7 @@ pub struct OrgConfig {
     pub search: SearchConfig,
     pub indexer: IndexerConfig,
     pub server: ServerConfig,
+    pub agents: AgentsConfig,
 }
 
 impl OrgConfig {

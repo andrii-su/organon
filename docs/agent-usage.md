@@ -89,7 +89,7 @@ Add this to your Claude Desktop `mcpServers` config:
 | `find_duplicates` | Identify exact duplicate groups |
 | `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime |
 | `get_impact` | Reverse-dependency impact for a file |
-| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits; paths relative to the scope |
+| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits, other worktrees and unmerged branches changing the same file (`elsewhere`); paths relative to the scope |
 | `list_saved_queries` | List persisted named queries |
 | `run_saved_query` | Execute a named query |
 | `list_by_lifecycle` | Filter entities by lifecycle state (active, stale, archived) |
@@ -106,7 +106,9 @@ Add this to your Claude Desktop `mcpServers` config:
    - `get_file_content` to read the actual source.
    - `prepare_edit` before editing a file: one short answer with impact,
      related tests and recent commits. Use `get_impact` for the full list of
-     dependents.
+     dependents. If `elsewhere` is not empty, another worktree or unmerged
+     branch changes the same file: expect a merge conflict, and coordinate,
+     pick another file, or rebase after it merges.
    - `get_impact` before editing to understand blast radius. If `warnings` is
      non-empty or `index.status` is `stale`, dependents may be missing: confirm
      with a text search before a rename or refactor. It returns 50 entries per

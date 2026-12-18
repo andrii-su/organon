@@ -2268,7 +2268,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Call before editing a file. One compact answer: index status and lifecycle, impact (risk, direct/total dependents, top dependents), files it uses, likely tests with reasons, and the last commits (author, date, subject). Paths are relative to `root`; `path` may be relative too. Read `warnings` before trusting impact."
+        description = "Call before editing a file. One compact answer: index status and lifecycle, impact (risk, direct/total dependents, top dependents), files it uses, likely tests with reasons, the last commits (author, date, subject), and `elsewhere`: other worktrees or unmerged branches changing the same file (likely merge conflict). Paths are relative to `root`; `path` may be relative too. Read `warnings` before trusting impact."
     )]
     async fn prepare_edit(
         &self,
