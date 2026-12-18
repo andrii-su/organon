@@ -108,7 +108,7 @@ impl McpService {
     /// One-call briefing before editing `path`.
     pub fn prepare_edit(&self, path: &str, limit: usize) -> Result<PrepareEditResponse> {
         let limit = limit.clamp(1, MAX_LIST);
-        let path = self.resolve_session_path(path);
+        let path = self.resolve_path(path);
         let impact = self.get_impact(&path, IMPACT_DEPTH)?;
         let graph = self.open_graph()?;
         let entity = graph.get_by_path(&path)?;
@@ -170,16 +170,6 @@ impl McpService {
                 .collect(),
             warnings: impact.warnings,
         })
-    }
-
-    /// Absolute form of a request path; relative paths start at the scope.
-    pub(crate) fn resolve_session_path(&self, path: &str) -> String {
-        match &self.scope {
-            Some(scope) if Path::new(path).is_relative() => {
-                crate::normalize_request_path(&scope.join(path).to_string_lossy())
-            }
-            _ => crate::normalize_request_path(path),
-        }
     }
 
     /// `path` relative to the session scope when inside it, else unchanged.
