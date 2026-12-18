@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod bridge;
 pub mod content;
+mod lines;
 pub mod prepare;
 use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
 pub use content::FileContent;
@@ -109,6 +110,10 @@ pub struct SearchHit {
     /// the text index only, which is not refreshed at query time. Re-read it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed_since_indexed: bool,
+    /// Best matching lines of the file on disk, grep style: `12:text` for a
+    /// match, `11-text` for context, `--` between blocks (`search_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -539,6 +544,10 @@ pub struct SearchFilesRequest {
     /// When true, each hit includes an explanation block with score breakdown,
     /// matched terms, and human-readable ranking reasons.
     pub explain: Option<bool>,
+    /// Paths only, without matching lines (default false).
+    pub paths_only: Option<bool>,
+    /// Context lines around each matching line (default 2, max 5).
+    pub context: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1368,6 +1377,7 @@ impl McpService {
                 source: "vector".to_string(),
                 explanation: None,
                 changed_since_indexed: changed,
+                lines: Vec::new(),
             });
         }
         Ok((hits, parsed.refresh))
@@ -1550,6 +1560,11 @@ impl McpService {
             let graph = self.open_graph()?;
             rows = apply_metadata_filter(rows, &graph, metadata_filter)?;
         }
+        // The backends match the prefix as a string, so `/repo` also matches
+        // `/repo-secrets/...`; keep hits inside the scope directory only.
+        if let Some(prefix) = path_prefix.as_deref() {
+            rows.retain(|(path, _)| path_within_prefix(path, prefix));
+        }
         rows.truncate(limit);
 
         Ok((
@@ -1569,6 +1584,7 @@ impl McpService {
                     SearchHit {
                         score: entry.combined_score,
                         changed_since_indexed: changed.contains(&path),
+                        lines: Vec::new(),
                         path,
                         source,
                         explanation,
@@ -1628,6 +1644,7 @@ impl McpService {
                         source: "seed".to_string(),
                         explanation: None,
                         changed_since_indexed: false,
+                        lines: Vec::new(),
                     },
                 );
             }
@@ -2168,7 +2185,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for per-hit score breakdown. Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
+        description = "Search files (mode fts for exact words and identifiers, vector or hybrid for meaning). Hits whose file contains query words carry their best matching lines with line numbers and 2 lines of context, like `grep -n -C2` (`paths_only` to skip, `context` to change). Pass explain=true for per-hit score breakdown. Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
     )]
     async fn search_files(
         &self,
@@ -2177,6 +2194,8 @@ impl OrganonMcpServer {
         let (mode, fallback) =
             runnable_search_mode(req.mode.unwrap_or(SearchMode::Vector), python_layer_lookup);
         let explain = req.explain.unwrap_or(false);
+        let line_terms = (!req.paths_only.unwrap_or(false)).then(|| lines::query_terms(&req.query));
+        let context = req.context.unwrap_or(lines::DEFAULT_CONTEXT);
         let metadata_filter = build_find_filter(
             req.state,
             req.extension,
@@ -2194,13 +2213,22 @@ impl OrganonMcpServer {
                 &metadata_filter,
                 explain,
             )
-            .map(|(items, refresh)| {
+            .map(|(mut items, refresh)| {
+                let left_out = line_terms
+                    .as_ref()
+                    .map_or(0, |terms| attach_matching_lines(&mut items, terms, context));
+                let budget_note = (left_out > 0).then(|| {
+                    format!(
+                        "matching lines left out for {left_out} lower-ranked hit(s) to keep the answer short; narrow with path_prefix or read them with get_file_content"
+                    )
+                });
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
                     warnings: fallback
                         .into_iter()
                         .chain(refresh_warning(refresh))
+                        .chain(budget_note)
                         .collect(),
                 })
             })
@@ -2636,6 +2664,42 @@ fn build_explanation(
         text_preview: entry.text_preview.clone(),
         reasons,
     }
+}
+
+/// Give hits, best first, their matching lines from the file on disk, until
+/// [`lines::MAX_TOTAL_CHARS`] are used; returns how many hits were left as
+/// paths only for the budget (unread hits after it ran out count too). The first hit with matches always
+/// gets its lines, so it alone may exceed the budget (at most
+/// [`lines::MAX_MATCHES`] blocks of `2 * context + 1` clipped lines).
+/// Sensitive files get none: the index never holds their text, and neither
+/// do answers.
+fn attach_matching_lines(hits: &mut [SearchHit], terms: &[String], context: usize) -> usize {
+    let total = hits.len();
+    let mut used = 0;
+    let mut left_out = 0;
+    for (i, hit) in hits.iter_mut().enumerate() {
+        if used >= lines::MAX_TOTAL_CHARS {
+            // Budget spent: do not read the remaining files at all.
+            return left_out + (total - i);
+        }
+        let path = Path::new(&hit.path);
+        if organon_core::sensitive::is_sensitive(path) {
+            continue;
+        }
+        let found = lines::file_matching_lines(path, terms, context);
+        if found.is_empty() {
+            continue;
+        }
+        let size: usize = found.iter().map(|l| l.chars().count() + 3).sum();
+        if used > 0 && used + size > lines::MAX_TOTAL_CHARS {
+            // Too big for what is left; a smaller later hit may still fit.
+            left_out += 1;
+            continue;
+        }
+        used += size;
+        hit.lines = found;
+    }
+    left_out
 }
 
 fn build_find_filter(
@@ -3389,6 +3453,35 @@ mod tests {
     }
 
     #[test]
+    fn search_files_keeps_hits_inside_the_scope_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("scope")).unwrap();
+        std::fs::create_dir(root.join("scope-x")).unwrap();
+        let scope = root.join("scope");
+        let (svc, graph, _db) = temp_scoped_service(scope.to_str().unwrap());
+        let paths = real_fts_files(&graph, &root, &["scope/in.py", "scope-x/out.py"]);
+
+        let hits = svc
+            .search_files(
+                "zebra",
+                5,
+                None,
+                SearchMode::Fts,
+                &FindFilter::default(),
+                false,
+            )
+            .unwrap();
+
+        let found: Vec<_> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            found,
+            [paths[0].as_str()],
+            "a sibling with the scope as name prefix"
+        );
+    }
+
+    #[test]
     fn search_files_drops_deleted_fts_hit() {
         let (svc, graph, _db) = temp_service();
         let dir = tempfile::tempdir().unwrap();
@@ -3555,6 +3648,47 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, strong, "{hits:?}");
         assert!(hits[0].score > hits[1].score, "{hits:?}");
+    }
+
+    #[test]
+    fn hits_get_matching_lines_except_sensitive_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("sensitive.rs");
+        let secret = dir.path().join(".env");
+        std::fs::write(&code, "const PATTERNS: &[&str] = &[\n    \"*.pem\",\n];\n").unwrap();
+        std::fs::write(&secret, "PEM_KEY=hunter2\n").unwrap();
+        let hit = |path: &Path| SearchHit {
+            path: path.to_string_lossy().into_owned(),
+            score: 1.0,
+            source: "fts".into(),
+            explanation: None,
+            changed_since_indexed: false,
+            lines: Vec::new(),
+        };
+        let mut hits = vec![hit(&code), hit(&secret)];
+        assert_eq!(
+            attach_matching_lines(&mut hits, &lines::query_terms("pem"), 1),
+            0
+        );
+        assert_eq!(
+            hits[0].lines,
+            ["1-const PATTERNS: &[&str] = &[", "2:    \"*.pem\",", "3-];"]
+        );
+        assert!(hits[1].lines.is_empty(), "no text of sensitive files");
+        let json = serde_json::to_value(&hits[1]).unwrap();
+        assert!(json.get("lines").is_none(), "empty lines are left out");
+
+        // Over the total budget, lower-ranked hits keep only their path.
+        let big = dir.path().join("big.rs");
+        std::fs::write(&big, format!("pem {}\n", "x".repeat(190)).repeat(3)).unwrap();
+        let mut many: Vec<_> = (0..30).map(|_| hit(&big)).collect();
+        let left_out = attach_matching_lines(&mut many, &lines::query_terms("pem"), 0);
+        let kept = many.iter().filter(|h| !h.lines.is_empty()).count();
+        assert!(kept > 0 && left_out > 0 && kept + left_out == 30);
+        assert!(
+            many[..kept].iter().all(|h| !h.lines.is_empty()),
+            "best first"
+        );
     }
 
     #[test]

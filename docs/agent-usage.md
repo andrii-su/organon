@@ -81,7 +81,7 @@ Add this to your Claude Desktop `mcpServers` config:
 
 | Tool | What it does |
 |---|---|
-| `search_files` | Semantic + keyword search over indexed files |
+| `search_files` | Semantic + keyword search over indexed files; hits carry matching lines with line numbers and 2 lines of context |
 | `get_entity` | Retrieve a single entity (function, class, module, etc.) |
 | `get_graph` | Return graph edges for a file or entity |
 | `get_file_content` | Read file text, whole or as a line window (`start_line`, `end_line`, `max_chars`); reports `truncated` and `next_start_line` |
@@ -101,7 +101,10 @@ Add this to your Claude Desktop `mcpServers` config:
 2. Run `organon index` to build vector embeddings.
 3. Connect Claude Desktop or Cursor using the MCP config above.
 4. The agent then works through the MCP tools:
-   - `search_files` to find relevant code.
+   - `search_files` to find relevant code. Use `mode: "fts"` for identifiers
+     and exact words. Each hit lists its best matching lines (`180:fn x`,
+     context as `179-...`), so open a file only when you need more than
+     those lines; pass `paths_only: true` when you only want file names.
    - `get_entity` and `get_graph` to understand entry points and dependencies.
    - `get_file_content` to read the actual source.
    - `prepare_edit` before editing a file: one short answer with impact,

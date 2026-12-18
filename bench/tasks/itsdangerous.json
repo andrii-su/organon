@@ -5,7 +5,7 @@
  "tasks": [
   {"id": "U1",
    "question": "Which files implement signature expiry?",
-   "organon": [{"name": "search_files", "arguments": {"query": "max_age expired", "mode": "fts", "limit": 10}}],
+   "organon": [{"name": "search_files", "arguments": {"query": "max_age expired", "mode": "fts", "limit": 10, "paths_only": true}}],
    "match": "item_paths",
    "baseline": ["grep -rln 'max_age' src"],
    "expect": ["src/itsdangerous/timed.py"],
