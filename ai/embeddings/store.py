@@ -19,6 +19,8 @@ TABLE_NAME = "entities"
 # BAAI/bge-small-en-v1.5 — 384 dims, ~130MB, fast on CPU
 DEFAULT_EMBED_MODEL = "BAAI/bge-small-en-v1.5"
 EMBED_DIM = 384
+# Texts per ONNX call when embedding a batch of files.
+EMBED_BATCH = 16
 
 _model = None  # lazy singleton
 _model_name = None
@@ -81,55 +83,101 @@ def _get_table(db_path: str | None = None):
         return db.create_table(TABLE_NAME, schema=schema)
 
 
-def embed_text(text: str) -> list[float]:
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    """Embed many texts in one model call (ONNX batches them)."""
+    if not texts:
+        return []
     model = _get_model()
-    embeddings = list(model.embed([text]))
-    return embeddings[0].tolist()
+    return [e.tolist() for e in model.embed(texts, batch_size=EMBED_BATCH)]
+
+
+def embed_text(text: str) -> list[float]:
+    return embed_texts([text])[0]
+
+
+def _where_any(predicates: list[str]) -> str:
+    """OR of predicates; a single predicate is returned unchanged."""
+    if len(predicates) == 1:
+        return predicates[0]
+    return " OR ".join(f"({p})" for p in predicates)
 
 
 def index_file(path: str, text: str, content_hash: str, db_path: str | None = None) -> None:
-    """Embed and store a file. Skips only when this path already has this hash.
+    """Embed and store one file. See `index_files`."""
+    index_files([(path, text, content_hash)], db_path=db_path)
 
-    Sensitive files are never stored, whatever the caller passes.
+
+def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -> int:
+    """Embed and store ``(path, text, content_hash)`` items; return how many were written.
+
+    One embedding call and one table write for the whole batch: every LanceDB
+    write adds a data fragment, and many small fragments slow down search.
+    Items whose path already has this hash are skipped. Sensitive files are
+    never stored, whatever the caller passes. For a path given twice, the last
+    item wins.
     """
-    if is_sensitive(path):
-        logger.debug("index_file: sensitive, not stored: %s", path)
-        return
+    latest: dict[str, tuple[str, str]] = {}
+    for path, text, content_hash in items:
+        if is_sensitive(path):
+            logger.debug("index_files: sensitive, not stored: %s", path)
+            continue
+        latest[path] = (text, content_hash)
+    if not latest:
+        return 0
     table = _get_table(db_path)
 
-    # Skip if this exact path is already indexed with the same hash. Identical
-    # content in another workspace still gets its own row so scoped search works.
+    # Skip paths already indexed with the same hash. Identical content in
+    # another workspace still gets its own row so scoped search works.
+    pairs = [
+        f"{_where_equals('path', path)} AND {_where_equals('content_hash', content_hash)}"
+        for path, (_text, content_hash) in latest.items()
+    ]
     try:
-        where = f"{_where_equals('path', path)} AND {_where_equals('content_hash', content_hash)}"
-        existing = table.search().where(where).limit(1).to_list()
-        if existing:
-            logger.debug("index_file: already indexed [%s]: %s", content_hash[:8], path)
-            return
+        existing = table.search().where(_where_any(pairs)).limit(len(pairs)).to_list()
+        for row in existing:
+            if latest.get(row["path"], (None, None))[1] == row["content_hash"]:
+                logger.debug("index_files: already indexed: %s", row["path"])
+                del latest[row["path"]]
     except Exception as e:
-        logger.debug("index_file: hash check failed: %s", e)
+        logger.debug("index_files: hash check failed: %s", e)
+    if not latest:
+        return 0
 
-    # Remove old entry for this path (hash changed).
+    # Remove old rows for these paths (hash changed).
+    paths = list(latest)
     try:
-        table.delete(_where_equals("path", path))
-        logger.debug("index_file: removed stale entry: %s", path)
+        table.delete(_where_any([_where_equals("path", path) for path in paths]))
     except Exception as e:
-        logger.debug("index_file: delete failed (ok if new): %s", e)
+        logger.debug("index_files: delete failed (ok if new): %s", e)
 
-    vector = embed_text(text)
-    preview = text[:500].replace("\n", " ")
-
+    vectors = embed_texts([text for text, _hash in latest.values()])
+    now = int(time.time())
     table.add(
         [
             {
                 "path": path,
                 "content_hash": content_hash,
-                "text_preview": preview,
+                "text_preview": text[:500].replace("\n", " "),
                 "vector": vector,
-                "indexed_at": int(time.time()),
+                "indexed_at": now,
             }
+            for (path, (text, content_hash)), vector in zip(latest.items(), vectors, strict=True)
         ]
     )
-    logger.debug("index_file: indexed [%s]: %s", content_hash[:8], path)
+    logger.debug("index_files: wrote %d row(s)", len(paths))
+    return len(paths)
+
+
+def compact(db_path: str | None = None) -> None:
+    """Merge small data fragments and drop superseded versions of the table.
+
+    Every write (index, refresh, delete) leaves a fragment or a version
+    behind; compacting after an indexing run keeps search fast.
+    """
+    from datetime import timedelta
+
+    table = _get_table(db_path)
+    table.optimize(cleanup_older_than=timedelta(minutes=10))
 
 
 def search(
@@ -215,14 +263,10 @@ def get_all_entries(db_path: str | None = None) -> list[dict]:
     try:
         table = _get_table(db_path)
         rows = (
-            table.search()
-            .select(["path", "content_hash", "indexed_at"])
-            .limit(100_000)
-            .to_list()
+            table.search().select(["path", "content_hash", "indexed_at"]).limit(100_000).to_list()
         )
         return [
-            {"path": r["path"], "content_hash": r["content_hash"]}
-            for r in _newest_per_path(rows)
+            {"path": r["path"], "content_hash": r["content_hash"]} for r in _newest_per_path(rows)
         ]
     except Exception as e:
         logger.warning("get_all_entries failed: %s", e)
