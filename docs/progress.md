@@ -177,8 +177,9 @@ that depends on an unmerged PR waits for it or joins it in one PR.
 
 - 2026-12-18: the owner turned on `delete_branch_on_merge` in organon, mfhub
   and melotheon, so a merged base branch is deleted and the PRs on it move to
-  `main`. Stale branches of closed PRs also disappear after merges, which
-  cuts the noise in `prepare_edit`'s `elsewhere` (#292).
+  `main`. Branches of PRs merged from now on disappear too, which cuts the
+  noise in `prepare_edit`'s `elsewhere` (#292); branches of closed (not
+  merged) PRs and of earlier merges stay until deleted by hand.
 
 ### Open questions (owner)
 
