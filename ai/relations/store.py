@@ -72,6 +72,37 @@ def delete_relations_from(path: str, db_path=None) -> int:
     return deleted
 
 
+_VERSION_TABLE = "relations_extractor"
+_VERSION_DDL = (
+    f"CREATE TABLE IF NOT EXISTS {_VERSION_TABLE} "
+    "(scope TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+)
+
+
+def relations_scopes_done(version: int, db_path=None) -> list[str]:
+    """Scopes whose files all had relations extracted by ``version`` or later.
+
+    A scope is an absolute path prefix, or "" for a run over everything.
+    """
+    with _db(db_path) as conn:
+        conn.execute(_VERSION_DDL)
+        rows = conn.execute(
+            f"SELECT scope FROM {_VERSION_TABLE} WHERE version >= ?", (version,)
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
+def mark_relations_done(scopes: list[str], version: int, db_path=None) -> None:
+    """Record that every file under ``scopes`` had relations extracted by ``version``."""
+    with _db(db_path) as conn:
+        conn.execute(_VERSION_DDL)
+        conn.executemany(
+            f"INSERT INTO {_VERSION_TABLE} (scope, version) VALUES (?, ?) "
+            "ON CONFLICT(scope) DO UPDATE SET version = excluded.version",
+            [(scope, version) for scope in scopes],
+        )
+
+
 # ── read ──────────────────────────────────────────────────────────────────────
 
 
