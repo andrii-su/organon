@@ -216,7 +216,7 @@ pub fn search_entities(params: SearchParams) -> Result<SearchPage> {
             1.0
         };
         for (path, rank) in results {
-            let normalized = 1.0 / (1.0 + rank.max(0.0));
+            let normalized = organon_core::graph::fts_relevance(rank);
             merged
                 .entry(path)
                 .and_modify(|entry| {

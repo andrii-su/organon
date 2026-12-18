@@ -1494,7 +1494,7 @@ impl McpService {
                 1.0
             };
             for (path, rank) in results {
-                let normalized = 1.0 / (1.0 + rank.max(0.0));
+                let normalized = organon_core::graph::fts_relevance(rank);
                 merged
                     .entry(path)
                     .and_modify(|entry| {
@@ -3438,6 +3438,55 @@ mod tests {
             hits[0].explanation.is_none(),
             "explain=false should not attach explanation"
         );
+    }
+
+    #[test]
+    fn search_files_fts_ranks_by_bm25() {
+        let (svc, graph, _file) = temp_service();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        // The weaker match sorts first by path, so path order would fail.
+        let weak = root.join("a_weak.rs").to_string_lossy().into_owned();
+        let strong = root.join("z_strong.rs").to_string_lossy().into_owned();
+        for (path, text) in [
+            (
+                &weak,
+                "a long file about many other things that mentions sqlite once \
+                 among gardening shopping lists cooking travel weather music",
+            ),
+            (&strong, "sqlite graph sqlite graph"),
+        ] {
+            std::fs::write(path, text).unwrap();
+            graph.upsert(&Entity::from_path(path).unwrap()).unwrap();
+            let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+            graph.update_fts(path, name, text).unwrap();
+        }
+        let hits = svc
+            .search_files(
+                "sqlite graph",
+                5,
+                None,
+                SearchMode::Fts,
+                &FindFilter::default(),
+                false,
+            )
+            .unwrap();
+        // Both terms are required by FTS5's implicit AND, so only `strong`
+        // matches "sqlite graph"; query one shared term to compare.
+        assert_eq!(hits[0].path, strong);
+        let hits = svc
+            .search_files(
+                "sqlite",
+                5,
+                None,
+                SearchMode::Fts,
+                &FindFilter::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, strong, "{hits:?}");
+        assert!(hits[0].score > hits[1].score, "{hits:?}");
     }
 
     #[test]
