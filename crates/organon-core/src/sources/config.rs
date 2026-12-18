@@ -14,6 +14,7 @@
 //! url = "https://cloud.example.com/remote.php/dav/files/me/notes/"
 //! user = "me"
 //! password_env = "ORGANON_NOTES_PASSWORD"   # the secret stays in the environment
+//! sync_interval_secs = 300                  # optional: `organon watch` syncs it
 //! ```
 
 use std::path::PathBuf;
@@ -36,7 +37,14 @@ pub struct SourceConfig {
     /// Absolute mirror directory (default `$ORGANON_HOME/sources/<name>/files`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror: Option<PathBuf>,
+    /// Sync every N seconds (at least 60) while `organon watch` watches a
+    /// directory containing the mirror. Unset: sync only on `organon source sync`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_interval_secs: Option<u64>,
 }
+
+/// Shortest allowed `sync_interval_secs`, to stay within provider rate limits.
+pub const MIN_SYNC_INTERVAL_SECS: u64 = 60;
 
 /// Where the files come from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +96,14 @@ impl SourceConfig {
         if let Some(mirror) = &self.mirror {
             if !mirror.is_absolute() {
                 bail!("source {}: mirror must be an absolute path", self.name);
+            }
+        }
+        if let Some(secs) = self.sync_interval_secs {
+            if secs < MIN_SYNC_INTERVAL_SECS {
+                bail!(
+                    "source {}: sync_interval_secs must be at least {MIN_SYNC_INTERVAL_SECS}",
+                    self.name
+                );
             }
         }
         Ok(())
@@ -171,6 +187,7 @@ url = "https://cloud.example.com/dav/notes/"
 user = "me"
 password_env = "NOTES_TOKEN"
 mirror = "/data/notes"
+sync_interval_secs = 300
 "#;
 
     #[test]
@@ -186,6 +203,16 @@ mirror = "/data/notes"
         );
         assert_eq!(doc.sources[1].kind_name(), "webdav");
         assert_eq!(doc.sources[1].mirror_dir(), PathBuf::from("/data/notes"));
+        assert_eq!(doc.sources[0].sync_interval_secs, None);
+        assert_eq!(doc.sources[1].sync_interval_secs, Some(300));
+    }
+
+    #[test]
+    fn rejects_sync_intervals_below_the_minimum() {
+        let mut cfg: SourceConfig = toml::from_str::<Doc>(TOML).unwrap().sources[1].clone();
+        assert!(cfg.validate().is_ok());
+        cfg.sync_interval_secs = Some(MIN_SYNC_INTERVAL_SECS - 1);
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
