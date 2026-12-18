@@ -434,6 +434,7 @@ The Rust CLI and MCP server invoke Python via `uv run --no-dev --project <organo
 - [docs/agent-usage.md](./docs/agent-usage.md) — how agents use Organon
 - [docs/claude-desktop.md](./docs/claude-desktop.md) — Claude Desktop setup
 - [docs/cursor.md](./docs/cursor.md) — Cursor setup
+- [docs/paseo.md](./docs/paseo.md) — MCP server for agents in the homelab Paseo pod
 - [docs/marketplaces.md](./docs/marketplaces.md) — distribution & marketplace status
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — contributor workflow
 - [Issues](https://github.com/andrii-su/organon/issues) — bugs, features, questions
