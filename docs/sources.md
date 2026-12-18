@@ -38,8 +38,19 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
   whose hash differs from what the engine wrote is copied to
   `<name>.conflict-<unix time>` before the remote version replaces it, and is
   left in place (not deleted) when the remote object is deleted. Every case is
-  listed in `SyncReport.conflicts`. Two objects claiming one path, and unsafe
-  paths (absolute, `..`), are skipped and listed in `SyncReport.skipped`.
+  listed in `SyncReport.conflicts`. The remote version is downloaded before
+  any copy is made, so a failed download leaves no copy behind, and a local
+  file that already holds the new content is no conflict. Unsafe paths
+  (absolute, `..`) are skipped and listed in `SyncReport.skipped`.
+- **Path clashes.** A change whose path another object still holds is retried
+  at the end of the sync, after the deletes and moves that may free it.
+  Still taken then (two objects claiming one path, or two objects swapping
+  paths), it is skipped and listed in `SyncReport.skipped`; the next sync
+  tries again.
+- **Known limits.** On a case-insensitive filesystem (macOS, Windows) two
+  remote paths that differ only in case land on one file; the later write
+  wins and both keys point at it. Mirrored files are written without exec
+  bits or symlinks: the mirror is for reading and indexing, not running.
 - **Rate limits.** `SourceError::RateLimited { retry_after }` is retried up to
   5 times per call, waiting `Retry-After` or exponential backoff, capped at
   60 s. Giving up leaves the old cursor, so the next run resumes.
@@ -89,7 +100,7 @@ and retried on the next tick.
 
 | Source | Change feed | Cursor | Version | Identity | Status |
 |---|---|---|---|---|---|
-| Git repository / remote | `git diff --name-status -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | `GitSource` |
+| Git repository / remote | `git diff --raw -z -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | `GitSource` |
 | WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | `WebDavSource` (snapshot walk) |
 | S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | plan |
 | Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
@@ -99,10 +110,16 @@ and retried on the next tick.
 
 Notes per provider, from their docs:
 
-- **Git.** The cursor is the last synced commit. `git diff -M -z` gives adds,
-  modifications, deletes and renames between two commits; `git show
-  <rev>:<path>` fetches bytes. A force-pushed remote can make the cursor
-  unreachable: treat a failed diff as `CursorExpired`.
+- **Git.** The cursor is the last synced commit. `git diff --raw -z -M`
+  gives adds, modifications, deletes and renames between two commits, with
+  blob ids; `git cat-file blob <id>` fetches bytes. A force-pushed remote can
+  make the cursor unreachable: `git cat-file -e <cursor>^{commit}` failing
+  means `CursorExpired`, and the engine takes a fresh snapshot. Deletes are
+  applied before renames and writes, so a directory replaced by a file
+  syncs. git runs with prompts off (`GIT_TERMINAL_PROMPT=0`, ssh
+  `BatchMode=yes`): missing credentials fail as an auth error instead of
+  hanging. Known limits: one `git cat-file` process per changed file, and
+  non-UTF-8 path names are mirrored lossily.
 - **WebDAV / Nextcloud.** `PROPFIND` with `Depth: 1` per collection (many
   servers refuse `Depth: infinity`), reading `getetag`, `getcontentlength`,
   `getlastmodified`, `resourcetype` and, on Nextcloud, `oc:fileid` (stable
