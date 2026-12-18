@@ -230,6 +230,12 @@ impl Graph {
                 content_hash TEXT NOT NULL,
                 content TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS scan_marks (
+                root       TEXT PRIMARY KEY,
+                version    TEXT NOT NULL,
+                scanned_at INTEGER NOT NULL
+            );
         ",
         )?;
         ensure_column(&self.conn, "entities", "git_author", "TEXT")?;
@@ -786,6 +792,44 @@ impl Graph {
     }
 
     /// Update accessed_at only if the new timestamp is later (avoids retrograde).
+    /// `touch_accessed` for many files in one transaction.
+    pub fn touch_accessed_many(&self, touches: &[(String, i64)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE entities SET accessed_at = ?2 WHERE path = ?1 AND accessed_at < ?2",
+            )?;
+            for (path, ts) in touches {
+                stmt.execute(params![path, ts])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Organon version that last ran a full scan of `root`, if any.
+    pub fn scan_mark(&self, root: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT version FROM scan_marks WHERE root = ?1",
+                params![root],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Record a full scan of `root` by `version`.
+    pub fn set_scan_mark(&self, root: &str, version: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO scan_marks (root, version, scanned_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(root) DO UPDATE SET version = excluded.version,
+                                             scanned_at = excluded.scanned_at",
+            params![root, version, Self::now_ts()],
+        )?;
+        Ok(())
+    }
+
     pub fn touch_accessed(&self, path: &str, ts: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE entities SET accessed_at = ?2 WHERE path = ?1 AND accessed_at < ?2",

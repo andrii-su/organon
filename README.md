@@ -384,10 +384,16 @@ reads active history unless `include_archive=true`; archived entries carry
 for active and archived payload estimates. `organon stats` shows both sizes.
 Archiving is a logical separation and does not shrink the database file.
 
-The watcher reconciles the index with the disk right after its startup scan
-(removing entities for files deleted while it was not running) and then every
-`[watch].reconcile_interval_secs` seconds (default 300, `0` disables), repairing
-any events it missed. MCP tools that depend on index completeness (`get_impact`,
+On start, the watcher reconciles the index with the disk: files added, changed
+(size or mtime) or deleted while it was not running are updated, moves keep
+their history, and reads update the access time used for lifecycle. A root
+that reconciles cleanly is not scanned again, so a warm start reads metadata
+only. The first start, the first start after an upgrade, and every start with
+`use_git_timestamps` hash all files. An edit that keeps the size and lands in
+the same second as the indexed mtime is only seen at the next full scan or
+change. It reconciles again every
+`[watch].reconcile_interval_secs` seconds (default 300, `0` disables),
+repairing any events it missed. MCP tools that depend on index completeness (`get_impact`,
 `get_entity`, `search_files`, `search_similar`, `query_route_files`,
 `graph_stats`) return an `index` field with `status` (`fresh` / `stale` /
 `unknown`) and counts of unindexed, changed and deleted files under the session
