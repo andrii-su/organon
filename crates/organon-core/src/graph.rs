@@ -1123,22 +1123,17 @@ impl Graph {
     }
 
     /// Full-text search. Returns (path, rank) pairs sorted by relevance.
+    ///
+    /// Each word of `query` is a quoted FTS5 phrase, so `graph.rs`,
+    /// `src/graph` or `search-mode` are searched as text instead of failing
+    /// as FTS5 syntax, and `AND`/`OR`/`NOT` in the query are plain words.
+    /// Phrases are OR-ed: a file needs any of them, and bm25 ranks files
+    /// matching more (and rarer) words first. With AND, a natural-language
+    /// query matched only files containing every word, usually none.
     pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
-        let sanitized = query
-            .chars()
-            .map(|c| {
-                if c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.') {
-                    c
-                } else {
-                    ' '
-                }
-            })
-            .collect::<String>();
-        let sanitized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
-        if sanitized.is_empty() {
+        let Some(fts_query) = fts_any_term_query(query) else {
             return Ok(vec![]);
-        }
-
+        };
         let mut stmt = self.conn.prepare(
             "SELECT path, bm25(entities_fts) AS score
              FROM entities_fts
@@ -1146,7 +1141,7 @@ impl Graph {
              ORDER BY score
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![sanitized, limit as i64], |row| {
+        let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?;
         let results: rusqlite::Result<Vec<_>> = rows.collect();
@@ -1479,6 +1474,19 @@ fn capture_text(entity: &Entity) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// FTS5 query matching any word of `query`, each word a quoted phrase.
+/// Words are split on whitespace and on characters other than letters,
+/// digits and `_ - / .`; `None` when no word is left.
+fn fts_any_term_query(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')))
+        .map(|word| word.trim_matches(|c| matches!(c, '-' | '/' | '.')))
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .map(|word| format!("\"{word}\""))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
 fn text_change(before: &str, after: &str) -> TextChange {
     let old_lines: Vec<&str> = before.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = after.split_inclusive('\n').collect();
@@ -1734,6 +1742,50 @@ mod tests {
     #[test]
     fn truncate_shorter_than_limit_is_identity() {
         assert_eq!(truncate_on_char_boundary("hello", 4000), "hello");
+    }
+
+    #[test]
+    fn fts_query_quotes_each_word_and_matches_any() {
+        assert_eq!(
+            fts_any_term_query("graph.rs NOT src/graph, search-mode?").as_deref(),
+            Some(r#""graph.rs" OR "NOT" OR "src/graph" OR "search-mode""#)
+        );
+        assert_eq!(fts_any_term_query("  -- ./ ?! "), None);
+        assert_eq!(
+            fts_any_term_query("say \"hi\"").as_deref(),
+            Some(r#""say" OR "hi""#)
+        );
+    }
+
+    #[test]
+    fn fts_search_takes_file_names_and_natural_language() {
+        let (g, _f) = tmp_graph();
+        g.update_fts(
+            "/r/graph.rs",
+            "graph.rs",
+            "pub fn fts_search() uses bm25 ranking",
+        )
+        .unwrap();
+        g.update_fts("/r/watch.rs", "watch.rs", "the watcher skips ignored files")
+            .unwrap();
+        g.update_fts("/r/notes.md", "notes.md", "search-mode notes")
+            .unwrap();
+        let top = |q: &str| {
+            g.fts_search(q, 5)
+                .unwrap()
+                .first()
+                .map(|(path, _)| path.clone())
+        };
+        // These were FTS5 syntax errors.
+        assert_eq!(top("graph.rs").as_deref(), Some("/r/graph.rs"));
+        assert_eq!(top("search-mode").as_deref(), Some("/r/notes.md"));
+        assert_eq!(top("NOT bm25").as_deref(), Some("/r/graph.rs"));
+        // Not every word needs to match.
+        assert_eq!(
+            top("how does the watcher skip ignored files").as_deref(),
+            Some("/r/watch.rs")
+        );
+        assert!(g.fts_search("?!", 5).unwrap().is_empty());
     }
 
     #[test]
