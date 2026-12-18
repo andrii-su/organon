@@ -216,7 +216,7 @@ Every entity carries its lifecycle and relationships, so agents never treat a 6-
 
 **Cursor** — add to `.cursor/mcp.json` in the project root (same shape). Full walkthroughs: [docs/claude-desktop.md](./docs/claude-desktop.md) · [docs/cursor.md](./docs/cursor.md).
 
-A session is scoped to the current directory by default; pass a path, `--scope <dir>`, or `--global` to widen it.
+A session is scoped to the current directory by default; pass a path, `--scope <dir>`, or `--global` to widen it. Tools that take a path or `path_prefix` accept it relative to the scope (`src/lib.rs`) or absolute; `..` cannot leave the scope.
 
 ### MCP Tools
 
