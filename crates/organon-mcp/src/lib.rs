@@ -2705,16 +2705,29 @@ impl OrganonMcpServer {
     }
 }
 
+/// Sent to the client at initialize; Claude Code puts it in the system prompt
+/// even while the tools themselves are deferred behind ToolSearch, so it is
+/// where an agent learns when to reach for organon instead of grep. It is in
+/// every session's context: keep it short. Tool names are in backticks (a test
+/// checks each one exists).
+const SERVER_INSTRUCTIONS: &str = "\
+organon indexes this workspace: files, imports, tests, symbols and git history. \
+Prefer it to grep, find and cat for questions about code structure:
+- before editing a file: `prepare_edit` (dependents, risk, likely tests, last commits) in one call;
+- what depends on a file, what breaks if it changes: `get_impact`;
+- where a function, class or type is defined: `find_symbol` (returns the body);
+- read one function or a line range, not the whole file: `get_file_content` with symbol or start_line/end_line;
+- files about a topic when you do not know the exact words: `search_files`.
+Use grep for an exact string you already know. If your client lists these tools as deferred, \
+load them first (in Claude Code: ToolSearch with \"+organon\").";
+
 #[tool_handler]
 impl ServerHandler for OrganonMcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         // The default names the rmcp crate and its version (`rmcp 3.x`).
         info.server_info = Implementation::new("organon", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(
-            "Local semantic filesystem graph. Tools return structured JSON objects. Resources expose entity lists."
-                .into(),
-        );
+        info.instructions = Some(SERVER_INSTRUCTIONS.into());
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
@@ -4232,6 +4245,25 @@ mod tests {
             );
         }
         assert_eq!(value.get("summary").is_some(), item.summary.is_some());
+    }
+
+    #[test]
+    fn instructions_name_only_real_tools_and_stay_short() {
+        let server = OrganonMcpServer::new(McpService::default());
+        let tools: Vec<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        let instructions = server.get_info().instructions.expect("instructions");
+
+        let named: Vec<&str> = instructions.split('`').skip(1).step_by(2).collect();
+        assert!(named.len() >= 5, "{named:?}");
+        for name in named {
+            assert!(tools.iter().any(|tool| tool == name), "no tool {name}");
+        }
+        assert!(instructions.len() < 1_000, "{} chars", instructions.len());
     }
 
     #[tokio::test]
