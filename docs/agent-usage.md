@@ -76,7 +76,7 @@ Add this to your Claude Desktop `mcpServers` config:
 | `search_files` | Semantic + keyword search over indexed files |
 | `get_entity` | Retrieve a single entity (function, class, module, etc.) |
 | `get_graph` | Return graph edges for a file or entity |
-| `get_file_content` | Read file content from the graph store |
+| `get_file_content` | Read file text, whole or as a line window (`start_line`, `end_line`, `max_chars`); reports `truncated` and `next_start_line` |
 | `build_context` | Assemble a compact context pack for a task description |
 | `find_duplicates` | Identify exact duplicate groups |
 | `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime |
