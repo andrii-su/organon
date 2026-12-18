@@ -58,6 +58,9 @@ Independent, each from `main`:
 - #279 fix(duplicates): every empty file has the same hash, so
   `find_duplicates` grouped unrelated empty files (on this repo its only
   group was five empty `__init__.py`); empty files are now left out.
+- #281 ci(dependabot): no new Python minors for the Docker image. #236
+  (3.12 → 3.15) could not build it: no onnxruntime wheel for cp315. #236 is
+  closed; the next minor is bumped by hand.
 - #280 ci: `timeout-minutes` on the CI jobs, so a hang fails in minutes
   instead of holding a runner for up to 6 hours (the #266 hang ran 67 min).
 
@@ -164,7 +167,7 @@ Why these were not started tonight:
 
 ## Summary of the night
 
-- 31 PRs (#250–#280): 13 independent of each other, the rest in two stacks
+- 32 PRs (#250–#281): 14 independent of each other, the rest in two stacks
   (related tests → `prepare_edit`; change sources → git, WebDAV, S3, CLI,
   watcher). Each says what, why and how it was verified, with before and
   after numbers.
