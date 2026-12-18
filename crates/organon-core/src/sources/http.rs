@@ -14,12 +14,37 @@ use anyhow::{anyhow, Context};
 use super::SourceError;
 
 /// One HTTP request.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+}
+
+/// `Authorization` values are redacted, so a request in an error message or
+/// log never shows a token.
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let v = if k.eq_ignore_ascii_case("authorization") {
+                    "<redacted>"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), v)
+            })
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// Status, headers (names lowercased) and body.
@@ -306,6 +331,19 @@ mod tests {
         ] {
             assert!(!is_loopback_url(url), "{url}");
         }
+    }
+
+    #[test]
+    fn debug_output_redacts_authorization() {
+        let req = HttpRequest {
+            headers: vec![("Authorization".into(), "Bearer sl.secret".into())],
+            ..HttpRequest::default()
+        };
+        let shown = format!("{req:?}");
+        assert!(
+            !shown.contains("sl.secret") && shown.contains("<redacted>"),
+            "{shown}"
+        );
     }
 
     #[test]
