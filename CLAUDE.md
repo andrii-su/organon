@@ -19,8 +19,10 @@ Notes for agents working on this repo. Keep them short and current.
   --tests -j2` takes about 8 minutes. Also set `CARGO_INCREMENTAL=0` and
   `CARGO_PROFILE_{DEV,TEST}_DEBUG=0`: with debuginfo the target dir fills the
   10 GB volume and the linker aborts (leaving core dumps in the worktree).
-- `ci.yml` runs only on PRs to `main`: stacked PRs get only the repo-policy
-  checks until their base merges, so run the Rust checks locally for them.
+- No stacked PRs: every PR starts from fresh `main`. A change that needs an
+  unmerged PR waits for it or joins it in one PR. (Stacks went wrong here:
+  PRs merged into a base branch after the base had merged never reached
+  `main`, and `ci.yml`, which runs only on PRs to `main`, skipped them.)
 - With `CARGO_TARGET_DIR` outside the repo, set `ORGANON_PYTHON_PROJECT=<repo>`
   for `cargo test`; `tests/python_root.rs` still fails there because it needs
   the binary inside the repo (CI covers it).
@@ -57,8 +59,10 @@ Notes for agents working on this repo. Keep them short and current.
 
 - Query-time refresh (`ai/freshness.py`) has a file budget and a time budget.
   Tests that check one budget must lift the other, or they fail on slow runners.
-- `delete_branch_on_merge` is off: after a stack's base PR merges, change
-  the next PR's base to `main` by hand (`gh pr edit N --base main`).
+- `delete_branch_on_merge` is on (since 2026-12-18): GitHub deletes a merged
+  head branch and retargets PRs based on it to `main`. Before that, such PRs
+  were merged into the stale base branch and never reached `main`. Stacks
+  are still avoided (rule above).
 - Every merge to `main` is released automatically: the `release-merge` job in
   `package-smoke.yml` runs `tools/release_merge.sh`, which waits for CI and
   security to pass, then tags `vX.Y.Z` and dispatches Release and Docker.
