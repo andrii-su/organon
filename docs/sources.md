@@ -53,7 +53,7 @@ ChangeSource ──changes(cursor)──▶ SyncEngine ──writes──▶ mir
 
 | Source | Change feed | Cursor | Version | Identity | Status |
 |---|---|---|---|---|---|
-| Git repository / remote | `git diff --name-status -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | planned next |
+| Git repository / remote | `git diff --name-status -M <cursor> <rev>` after `git fetch` | commit id | blob id | path (renames via `-M`) | `GitSource` |
 | WebDAV / Nextcloud | `PROPFIND` walk (snapshot); RFC 6578 `sync-collection` where supported | listing marker / sync token | `getetag` | href; `oc:fileid` on Nextcloud | `WebDavSource` (snapshot walk) |
 | S3-compatible | `ListObjectsV2` pages (snapshot); S3 Event Notifications via SQS for push | continuation token per page | `ETag` | key | plan |
 | Google Drive | `changes.list` from `changes.getStartPageToken` | `newStartPageToken` | `md5Checksum` / `version` | file id | plan |
@@ -104,7 +104,7 @@ Notes per provider, from their docs:
 ## Roadmap
 
 1. Engine, trait and state (this change).
-2. Git adapter: mirror a branch or remote without checking it out.
+2. Git adapter: mirror a branch or remote without checking it out (done).
 3. WebDAV / Nextcloud adapter over `curl`, tested against a fake server (done).
    Next: skip subtrees whose collection ETag is unchanged; RFC 6578 deltas.
 4. `[[sources]]` config and `organon source sync <name>`; `organon watch`
