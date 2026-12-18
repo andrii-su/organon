@@ -20,8 +20,16 @@ warm-up round first, then the median of `--repeat` rounds) and the baseline
 shell commands run in the repository. Both report the text an agent would
 read (characters; ~4 per token), wall time, and recall: the share of `expect`
 strings found in the output. With `"match": "item_paths"` (for search and
-context tools) organon's recall counts only the `items[].path` values of its
-responses, so a path quoted in a snippet or a relation is not a hit. The
+context tools) only paths count on both sides: organon's `items[].path`
+values and the file part of grep's `path:line:text` lines, so a path quoted
+in a snippet, a relation or a matching line is not a hit.
+
+Baselines are what an agent would type from the question: its words (or the
+identifiers organon's call is given, so both sides know the same), over the
+whole repository (`grep -rI --exclude-dir=.git --exclude-dir=bench .`; the
+task files quote their own answers), not directories picked because the
+answer is there. Both sides are scored on the same `expect` facts (paths,
+code lines), never on one side's wording. The
 repository must already be indexed (with `ORGANON_HOME` pointing at that
 index), or pass `--index`.
 
@@ -204,8 +212,18 @@ def run_organon(
     )
 
 
-def run_baseline(repo: Path, commands: list[str], expect: list[str]) -> Measure:
-    """Run the baseline shell commands in the repository, as an agent's tools would."""
+def output_paths(text: str) -> str:
+    """File paths of grep-style output (`path` or `path:line:text`), one per
+    line: the baseline's counterpart of `item_paths`, so a path quoted in a
+    matching line is not a hit for either side."""
+    return "\n".join(line.split(":", 1)[0].removeprefix("./") for line in text.splitlines())
+
+
+def run_baseline(
+    repo: Path, commands: list[str], expect: list[str], match: str | None = None
+) -> Measure:
+    """Run the baseline shell commands in the repository, as an agent's tools
+    would. With `match="item_paths"` only the paths of the output count."""
     started = time.perf_counter()
     outputs = [
         subprocess.run(
@@ -219,7 +237,7 @@ def run_baseline(repo: Path, commands: list[str], expect: list[str]) -> Measure:
         calls=len(commands),
         chars=len(text),
         ms=round(elapsed, 1),
-        recall=recall(text, expect),
+        recall=recall(output_paths(text) if match == "item_paths" else text, expect),
     )
 
 
@@ -298,7 +316,7 @@ def main() -> int:
         for task in suite["tasks"]:
             expect = task.get("expect", [])
             organon = run_organon(session, task["organon"], expect, args.repeat, task.get("match"))
-            baseline = run_baseline(repo, task.get("baseline", []), expect)
+            baseline = run_baseline(repo, task.get("baseline", []), expect, task.get("match"))
             results.append(
                 Result(
                     task["id"],
