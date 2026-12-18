@@ -108,6 +108,13 @@ Objects larger than 100 MiB are skipped. Credential and rate-limit errors
 stop the sync, as does any error in a delta (git), whose cursor must not move
 past a change that was not applied.
 
+One sync per source runs at a time: a sync holds `state.lock` next to the
+source's `state.db`, and a second one (`organon source sync` while a watcher
+syncs) fails at once with "another sync of this source is running" and can
+be retried. On a case-insensitive file system (macOS, Windows), objects whose
+paths differ only in ASCII case (`README.md`, `readme.md`) would share one
+file: the first is mirrored, the others are reported under `skipped`.
+
 With `sync_interval_secs`, `organon watch` syncs the source itself: once
 before its initial scan, then every interval. It only syncs sources whose
 mirror is inside a directory it watches (others are listed and skipped), so
