@@ -34,6 +34,9 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod prepare;
+pub use prepare::{PrepareEditRequest, PrepareEditResponse};
+
 const MAX_MCP_RESULTS: usize = 100;
 const MAX_MCP_CONTEXT_BUDGET: usize = 100_000;
 const MAX_MCP_GRAPH_DEPTH: u8 = 5;
@@ -1950,6 +1953,19 @@ impl OrganonMcpServer {
     }
 
     #[tool(
+        description = "Call before editing a file. One compact answer: index status and lifecycle, impact (risk, direct/total dependents, top dependents), files it uses, likely tests with reasons, and the last commits (author, date, subject). Paths are relative to `root`; `path` may be relative too. Read `warnings` before trusting impact."
+    )]
+    async fn prepare_edit(
+        &self,
+        Parameters(req): Parameters<PrepareEditRequest>,
+    ) -> Result<Json<PrepareEditResponse>, String> {
+        self.service
+            .prepare_edit(&req.path, req.limit.unwrap_or(prepare::DEFAULT_LIST))
+            .map(Json)
+            .map_err(|e| e.to_string())
+    }
+
+    #[tool(
         description = "Reverse dependency analysis: show what files import/depend on a given file. Useful before rename, refactor, or delete. Check `warnings` and `index.status`: a stale index means dependents can be missing."
     )]
     async fn get_impact(
@@ -2431,6 +2447,60 @@ mod tests {
 
         assert!(err.contains("sensitive"), "{err}");
         assert!(!err.contains("zzz"), "{err}");
+    }
+
+    #[test]
+    fn prepare_edit_summarises_impact_tests_and_uses_with_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = |rel: &str| root.join(rel).display().to_string();
+        let (svc, graph, _db) = temp_scoped_service(root.to_str().unwrap());
+        for rel in [
+            "src/auth.rs",
+            "src/api.rs",
+            "src/main.rs",
+            "src/util.rs",
+            "tests/auth_test.rs",
+        ] {
+            graph.upsert(&test_entity(&p(rel))).unwrap();
+        }
+        graph
+            .upsert_relation(&p("src/api.rs"), &p("src/auth.rs"), "imports")
+            .unwrap();
+        graph
+            .upsert_relation(&p("src/main.rs"), &p("src/api.rs"), "imports")
+            .unwrap();
+        graph
+            .upsert_relation(&p("src/auth.rs"), &p("src/util.rs"), "imports")
+            .unwrap();
+        graph
+            .upsert_relation(&p("tests/auth_test.rs"), &p("src/auth.rs"), "imports")
+            .unwrap();
+
+        // A relative request path resolves against the session scope.
+        let brief = svc.prepare_edit("src/auth.rs", 10).unwrap();
+
+        assert_eq!(brief.path, "src/auth.rs");
+        assert_eq!(brief.root.as_deref(), root.to_str());
+        assert_eq!(brief.lifecycle.as_deref(), Some("active"));
+        assert_eq!((brief.impact.direct, brief.impact.total), (2, 3));
+        assert_eq!(
+            brief.impact.dependents,
+            ["src/api.rs", "tests/auth_test.rs", "src/main.rs"]
+        );
+        assert_eq!(brief.uses, ["src/util.rs"]);
+        assert_eq!(brief.tests[0].path, "tests/auth_test.rs");
+        assert!(
+            brief.tests[0].why.contains("name match"),
+            "{}",
+            brief.tests[0].why
+        );
+        assert!(!brief.tests[0].why.contains("test file"));
+        assert!(brief.commits.is_empty(), "not a git repository");
+
+        let short = svc.prepare_edit(&p("src/auth.rs"), 1).unwrap();
+        assert_eq!(short.impact.dependents.len(), 1);
+        assert_eq!(short.impact.more, 2);
     }
 
     fn temp_scoped_service(scope: &str) -> (McpService, Graph, NamedTempFile) {
@@ -3021,6 +3091,7 @@ mod tests {
             "get_file_content",
             "get_history",
             "get_impact",
+            "prepare_edit",
             "find_duplicates",
             "search_similar",
             "list_saved_queries",

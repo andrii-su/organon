@@ -228,6 +228,7 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 | `get_entity` | Full metadata and lifecycle state for a path |
 | `get_graph` | Import/reference graph rooted at a file |
 | `get_impact` | Reverse dependencies — what breaks if this file changes |
+| `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits |
 | `get_history` | Lifecycle and content-change history for a file |
 | `query_history_events` | Paged file events between inclusive UTC dates, optionally including the archive |
 | `get_file_content` | Read file content (optionally a line range) |
