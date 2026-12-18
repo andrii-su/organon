@@ -198,3 +198,66 @@ def test_get_relations_target(tmp_path):
     assert len(result) == 1
     assert result[0]["from"] == "/x.py"
     assert result[0]["to"]   == "/y.py"
+
+
+# ── Rust paths ────────────────────────────────────────────────────────────────
+
+
+def _rust_workspace(tmp_path: Path) -> Path:
+    """Workspace with crates `core-lib` (graph, sources/{mod, git}) and `cli`."""
+    (tmp_path / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+    core = tmp_path / "crates" / "core-lib"
+    (core / "src" / "sources").mkdir(parents=True)
+    (core / "Cargo.toml").write_text('[package]\nname = "core-lib"\nversion = "0.1.0"\n')
+    (core / "src" / "lib.rs").write_text("pub mod graph;\npub(crate) mod sources;\n")
+    (core / "src" / "graph.rs").write_text("pub struct Graph;\n")
+    (core / "src" / "sources.rs").write_text("pub mod git;\n")
+    (core / "src" / "sources" / "git.rs").write_text("use super::super::graph::Graph;\n")
+    cli = tmp_path / "crates" / "cli"
+    (cli / "src").mkdir(parents=True)
+    (cli / "tests").mkdir()
+    (cli / "Cargo.toml").write_text('[package]\nname = "cli"\nversion = "0.1.0"\n')
+    return tmp_path
+
+
+def _targets(path: Path, kind: str) -> set[str]:
+    return {Path(t).name for _, t, k in extract_relations(str(path)) if k == kind}
+
+
+def test_extract_rs_pub_mod_and_nested_module_dir(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    src = ws / "crates" / "core-lib" / "src"
+    assert _targets(src / "lib.rs", "mod") == {"graph.rs", "sources.rs"}
+    # `mod git;` in sources.rs lives in sources/git.rs (2018 layout).
+    assert _targets(src / "sources.rs", "mod") == {"git.rs"}
+
+
+def test_extract_rs_use_and_qualified_paths(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    src = ws / "crates" / "core-lib" / "src"
+    assert _targets(src / "sources" / "git.rs", "imports") == {"graph.rs"}
+
+    main = ws / "crates" / "cli" / "src" / "main.rs"
+    main.write_text(
+        "use core_lib::{graph::{self, Graph as G}, sources::git};\n"
+        "use std::io;\n"
+        "fn f() { let _ = core_lib::graph::Graph; crate::nothing::x(); }\n"
+    )
+    assert _targets(main, "imports") == {"graph.rs", "git.rs"}
+
+
+def test_extract_rs_crate_paths_outside_src_do_not_resolve(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    core = ws / "crates" / "core-lib"
+    (core / "tests").mkdir()
+    test = core / "tests" / "graph_tests.rs"
+    # `crate::` in an integration test is the test crate itself, not the library.
+    test.write_text("use crate::graph::Graph;\nuse core_lib::sources;\n")
+    assert _targets(test, "imports") == {"sources.rs"}
+
+
+def test_extract_rs_crate_root_only_paths_are_not_linked(tmp_path):
+    ws = _rust_workspace(tmp_path)
+    src = ws / "crates" / "core-lib" / "src"
+    (src / "graph.rs").write_text("use crate::Thing;\nuse self::Inner;\n")
+    assert _targets(src / "graph.rs", "imports") == set()

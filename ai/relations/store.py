@@ -72,6 +72,25 @@ def delete_relations_from(path: str, db_path=None) -> int:
     return deleted
 
 
+_VERSION_TABLE = "relations_extractor"
+
+
+def relations_version(db_path=None) -> int:
+    """Version of the extractor that last refreshed every file's relations (0 if never)."""
+    with _db(db_path) as conn:
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {_VERSION_TABLE} (version INTEGER NOT NULL)")
+        row = conn.execute(f"SELECT MAX(version) FROM {_VERSION_TABLE}").fetchone()
+    return int(row[0] or 0)
+
+
+def set_relations_version(version: int, db_path=None) -> None:
+    """Record that every file's relations were extracted by ``version``."""
+    with _db(db_path) as conn:
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {_VERSION_TABLE} (version INTEGER NOT NULL)")
+        conn.execute(f"DELETE FROM {_VERSION_TABLE}")
+        conn.execute(f"INSERT INTO {_VERSION_TABLE} (version) VALUES (?)", (version,))
+
+
 # ── read ──────────────────────────────────────────────────────────────────────
 
 

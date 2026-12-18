@@ -19,6 +19,7 @@ from ai.indexer import (
     run_once,
     vector_coverage,
 )
+from ai.relations.store import relations_version
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
@@ -243,6 +244,38 @@ def test_run_once_replaces_stale_outgoing_relations(tmp_db):
     ).fetchall()
     conn.close()
     assert rows == [("/src/main.py", "/src/other.py", "imports")]
+
+
+def test_run_once_backfills_relations_of_unchanged_files_once(tmp_db):
+    indexed = [
+        {"path": "/src/main.py", "content_hash": "hash_main"},
+        {"path": "/src/utils.py", "content_hash": "hash_utils"},
+    ]
+    fts = {"/src/main.py", "/src/utils.py"}
+    with (
+        patch("ai.indexer.get_all_entries", return_value=indexed),
+        patch("ai.indexer.get_fts_paths", return_value=fts),
+        patch("ai.indexer.extract_text") as mock_text,
+        patch("ai.indexer.extract_relations", return_value=[]) as mock_rels,
+    ):
+        run_once(tmp_db)
+        assert mock_text.call_count == 0  # nothing re-indexed ...
+        assert {c.args[0] for c in mock_rels.call_args_list} == {"/src/main.py", "/src/utils.py"}
+
+        mock_rels.reset_mock()
+        run_once(tmp_db)
+        assert mock_rels.call_count == 0  # ... and the backfill runs once
+
+
+def test_scoped_run_backfills_scope_but_keeps_version(tmp_db):
+    with (
+        patch("ai.indexer.get_all_entries", return_value=[{"path": "/src/main.py", "content_hash": "hash_main"}]),
+        patch("ai.indexer.get_fts_paths", return_value={"/src/main.py"}),
+        patch("ai.indexer.extract_relations", return_value=[]) as mock_rels,
+    ):
+        run_once(tmp_db, path_prefixes=["/src/main.py"])
+        assert [c.args[0] for c in mock_rels.call_args_list] == ["/src/main.py"]
+    assert relations_version(db_path=tmp_db) == 0
 
 
 def test_run_once_returns_all_stat_keys(tmp_db):

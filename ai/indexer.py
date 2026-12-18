@@ -32,8 +32,13 @@ from ai.embeddings.store import (
 )
 from ai.extractor.extract import extract_text
 from ai.freshness import file_hash, mark_no_text, no_text_map
-from ai.relations.extract import extract_relations
-from ai.relations.store import delete_relations_from, upsert_relations
+from ai.relations.extract import RELATIONS_VERSION, extract_relations
+from ai.relations.store import (
+    delete_relations_from,
+    relations_version,
+    set_relations_version,
+    upsert_relations,
+)
 from ai.routes.fastapi import discover_routes, replace_route_index
 
 logger = logging.getLogger(__name__)
@@ -278,6 +283,7 @@ def run_once(
     }
 
     no_text = no_text_map(db_path)
+    relations_done: set[str] = set()
     for entity in entities:
         path = entity["path"]
         name = entity["name"]
@@ -352,16 +358,10 @@ def run_once(
             stats["errors"] += 1
             continue
 
-        # Extract and store explicit import/reference relations
-        try:
-            delete_relations_from(path, db_path=db_path)
-            rels = extract_relations(path)
-            if rels:
-                upsert_relations(rels, db_path=db_path)
-                logger.debug("relations: %d edges from %s", len(rels), path)
-        except Exception as e:
-            logger.debug("relation extraction failed for %s: %s", path, e)
+        _refresh_relations(path, db_path)
+        relations_done.add(path)
 
+    _backfill_relations(db_path, entities, relations_done, prefixes)
     _index_routes(db_path, active_paths, prefixes)
     logger.info(
         "done: %d indexed, %d skipped, %d sensitive skipped, %d errors (total %d)",
@@ -372,6 +372,46 @@ def run_once(
         stats["total"],
     )
     return stats
+
+
+def _refresh_relations(path: str, db_path: Path) -> None:
+    """Replace the explicit import/reference edges going out of ``path``."""
+    try:
+        delete_relations_from(path, db_path=db_path)
+        rels = extract_relations(path)
+        if rels:
+            upsert_relations(rels, db_path=db_path)
+            logger.debug("relations: %d edges from %s", len(rels), path)
+    except Exception as e:
+        logger.debug("relation extraction failed for %s: %s", path, e)
+
+
+def _backfill_relations(
+    db_path: Path, entities: list[dict], done: set[str], prefixes: list[str]
+) -> None:
+    """Re-extract relations of unchanged files once after the extractor improves.
+
+    Relations are otherwise extracted only for files being (re)indexed, so an
+    index built by an older extractor would keep its old edges until each file
+    changes. A scoped run refreshes its scope but leaves the version unchanged,
+    so the next full run still covers the rest.
+    """
+    try:
+        if relations_version(db_path=db_path) >= RELATIONS_VERSION:
+            return
+    except Exception as e:
+        logger.debug("relations version check failed: %s", e)
+        return
+    count = 0
+    for entity in entities:
+        path = entity["path"]
+        if path in done or is_ignored(path) or is_sensitive(path):
+            continue
+        _refresh_relations(path, db_path)
+        count += 1
+    if not prefixes:
+        set_relations_version(RELATIONS_VERSION, db_path=db_path)
+    logger.info("relations re-extracted for %d unchanged file(s)", count)
 
 
 def _readable_file(path: str) -> bool:
