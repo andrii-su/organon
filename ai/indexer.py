@@ -25,9 +25,10 @@ from ai.common.ignore import is_ignored
 from ai.common.paths import default_db
 from ai.common.sensitive import is_sensitive, sensitive_reason
 from ai.embeddings.store import (
+    compact,
     delete_path_from_store,
     get_all_entries,
-    index_file,
+    index_files,
     update_path_in_store,
 )
 from ai.extractor.extract import extract_text
@@ -39,6 +40,8 @@ from ai.routes.fastapi import discover_routes, replace_route_index
 logger = logging.getLogger(__name__)
 
 PACKAGE_NAME = "organon-ai"
+# Files embedded per model call and table write.
+VECTOR_BATCH = 16
 
 
 def indexer_version() -> str:
@@ -223,6 +226,28 @@ def reconcile_lancedb_paths(
     return reconciled
 
 
+def _flush_vectors(
+    pending: list[tuple[str, str, str]],
+    vectors_db_path: str | None,
+    indexed_pairs: set[tuple[str, str]],
+    stats: dict,
+) -> None:
+    """Embed and store the pending ``(path, text, hash)`` batch, then clear it."""
+    if not pending:
+        return
+    try:
+        index_files(list(pending), db_path=vectors_db_path)
+    except Exception as e:
+        logger.warning("error indexing %d file(s) (%s ...): %s", len(pending), pending[0][0], e)
+        stats["errors"] += len(pending)
+    else:
+        for path, _text, content_hash in pending:
+            indexed_pairs.add((path, content_hash))
+            logger.info("indexed: %s", path)
+        stats["indexed"] += len(pending)
+    pending.clear()
+
+
 def run_once(
     db_path: Path,
     *,
@@ -278,6 +303,7 @@ def run_once(
     }
 
     no_text = no_text_map(db_path)
+    pending: list[tuple[str, str, str]] = []
     for entity in entities:
         path = entity["path"]
         name = entity["name"]
@@ -339,18 +365,12 @@ def run_once(
             stats["errors"] += 1
             continue
 
-        try:
-            if needs_vector:
-                index_file(path, text, content_hash, db_path=vectors_db_path)
-                indexed_pairs.add((path, content_hash))
-                stats["indexed"] += 1
-                logger.info("indexed: %s", path)
-            else:
-                logger.debug("vector up-to-date: %s", path)
-        except Exception as e:
-            logger.warning("error indexing %s: %s", path, e)
-            stats["errors"] += 1
-            continue
+        if needs_vector:
+            pending.append((path, text, content_hash))
+            if len(pending) >= VECTOR_BATCH:
+                _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
+        else:
+            logger.debug("vector up-to-date: %s", path)
 
         # Extract and store explicit import/reference relations
         try:
@@ -362,6 +382,12 @@ def run_once(
         except Exception as e:
             logger.debug("relation extraction failed for %s: %s", path, e)
 
+    _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
+    if stats["indexed"] or pruned_vectors:
+        try:
+            compact(vectors_db_path)
+        except Exception as e:
+            logger.warning("vector store compaction failed (non-fatal): %s", e)
     _index_routes(db_path, active_paths, prefixes)
     logger.info(
         "done: %d indexed, %d skipped, %d sensitive skipped, %d errors (total %d)",
@@ -388,9 +414,7 @@ def vector_coverage(db_path: Path, path_prefixes: list[str] | None = None) -> di
     Only entities without an up-to-date vector are read.
     """
     prefixes = _normalize_prefixes(path_prefixes)
-    entries = [
-        e for e in get_all_entries() if not prefixes or _path_in_scope(e["path"], prefixes)
-    ]
+    entries = [e for e in get_all_entries() if not prefixes or _path_in_scope(e["path"], prefixes)]
     indexed_pairs = {(e["path"], e["content_hash"]) for e in entries}
     pending = 0
     not_embeddable = 0
