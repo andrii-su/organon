@@ -2,9 +2,10 @@
 //!
 //! `curl` brings TLS, proxies and HTTP/2 without adding a TLS stack to the
 //! binary. Credentials go to curl on stdin (`--config -`), never on the
-//! command line, where other local users could read them.
+//! command line, where other local users could read them. `~/.curlrc` is
+//! ignored (`-q`), so a user's curl defaults cannot change what is sent.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -13,12 +14,37 @@ use anyhow::{anyhow, Context};
 use super::SourceError;
 
 /// One HTTP request.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HttpRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+}
+
+/// `Authorization` values are redacted, so a request in an error message or
+/// log never shows a token.
+impl std::fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let v = if k.eq_ignore_ascii_case("authorization") {
+                    "<redacted>"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), v)
+            })
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url)
+            .field("headers", &headers)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 /// Status, headers (names lowercased) and body.
@@ -53,6 +79,31 @@ impl HttpResponse {
     }
 }
 
+/// Largest response body read: above the sync engine's default object cap
+/// ([`super::engine::DEFAULT_MAX_OBJECT_BYTES`]), so that cap, which skips
+/// big objects by their listed size, decides first.
+pub const MAX_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// True for `http(s)://localhost`, `127.x.x.x` and `[::1]` URLs, where plain
+/// HTTP does not cross a network.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Sends HTTP requests. Tests may substitute their own.
 pub trait HttpTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, SourceError>;
@@ -65,6 +116,7 @@ pub struct CurlTransport {
     /// access key id and secret key.
     aws_sigv4: Option<String>,
     timeout: Duration,
+    max_response_bytes: u64,
 }
 
 impl CurlTransport {
@@ -74,7 +126,15 @@ impl CurlTransport {
             credentials,
             aws_sigv4: None,
             timeout: Duration::from_secs(120),
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
+    }
+
+    /// Fail responses with a body over `bytes` (default
+    /// [`MAX_RESPONSE_BYTES`]).
+    pub fn with_max_response_bytes(mut self, bytes: u64) -> Self {
+        self.max_response_bytes = bytes;
+        self
     }
 
     /// Sign every request for S3 in `region` with `(access key id, secret)`.
@@ -83,30 +143,8 @@ impl CurlTransport {
             credentials: Some((access_key_id, secret_access_key)),
             aws_sigv4: Some(format!("aws:amz:{region}:s3")),
             timeout: Duration::from_secs(120),
+            max_response_bytes: MAX_RESPONSE_BYTES,
         }
-    }
-}
-
-/// A unique temporary file path, removed on drop.
-struct TempPath(std::path::PathBuf);
-
-impl TempPath {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("organon-http-{}-{n}.headers", std::process::id());
-        Self(std::env::temp_dir().join(name))
-    }
-
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempPath {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -122,11 +160,20 @@ fn curl_quote(value: &str) -> String {
 
 impl HttpTransport for CurlTransport {
     fn send(&self, req: &HttpRequest) -> Result<HttpResponse, SourceError> {
-        let headers_file = TempPath::new();
+        // A fresh private directory (0700, random name), so other local users
+        // can neither read the headers nor plant a file or symlink there.
+        let dump_dir = tempfile::Builder::new()
+            .prefix("organon-http-")
+            .tempdir()
+            .context("creating a temporary directory for curl")?;
+        let headers_file = dump_dir.path().join("headers");
         let mut config = vec![
             format!("url = {}", curl_quote(&req.url)),
             format!("request = {}", curl_quote(&req.method)),
             format!("max-time = {}", self.timeout.as_secs()),
+            // Fails early when Content-Length is too big; the read below
+            // enforces the cap when there is none.
+            format!("max-filesize = {}", self.max_response_bytes),
         ];
         for (name, value) in &req.headers {
             config.push(format!(
@@ -144,6 +191,8 @@ impl HttpTransport for CurlTransport {
             config.push(format!("data-binary = {}", curl_quote(body)));
         }
         let mut cmd = Command::new("curl");
+        // `-q` must come first to skip ~/.curlrc.
+        cmd.arg("-q");
         // On the command line, not in the config: curl skips unknown config
         // options silently, so a curl without SigV4 would send the keys as
         // Basic auth; an unknown argument makes it fail instead. The provider
@@ -153,7 +202,7 @@ impl HttpTransport for CurlTransport {
         }
         let mut child = cmd
             .args(["--silent", "--show-error", "--config", "-", "--dump-header"])
-            .arg(headers_file.path())
+            .arg(&headers_file)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -165,8 +214,25 @@ impl HttpTransport for CurlTransport {
             .expect("piped stdin")
             .write_all(config.join("\n").as_bytes())
             .context("writing curl config")?;
+        let mut body = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .take(self.max_response_bytes + 1)
+            .read_to_end(&mut body);
+        if read.is_ok() && body.len() as u64 > self.max_response_bytes {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(self.too_large(req));
+        }
         let out = child.wait_with_output().context("waiting for curl")?;
+        read.context("reading the curl response")?;
         if !out.status.success() {
+            // 63: --max-filesize exceeded.
+            if out.status.code() == Some(63) {
+                return Err(self.too_large(req));
+            }
             return Err(SourceError::Other(anyhow!(
                 "curl {} {}: {}",
                 req.method,
@@ -174,14 +240,25 @@ impl HttpTransport for CurlTransport {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        let raw = std::fs::read_to_string(headers_file.path()).context("reading headers")?;
+        let raw = std::fs::read_to_string(&headers_file).context("reading headers")?;
         let (status, headers) = parse_last_header_block(&raw)
             .ok_or_else(|| SourceError::Other(anyhow!("no HTTP status from {}", req.url)))?;
         Ok(HttpResponse {
             status,
             headers,
-            body: out.stdout,
+            body,
         })
+    }
+}
+
+impl CurlTransport {
+    fn too_large(&self, req: &HttpRequest) -> SourceError {
+        SourceError::Other(anyhow!(
+            "{} {}: response larger than {} bytes",
+            req.method,
+            req.url,
+            self.max_response_bytes
+        ))
     }
 }
 
@@ -232,6 +309,41 @@ mod tests {
             Err(SourceError::RateLimited { retry_after: Some(d) }) if d == Duration::from_secs(7)
         ));
         assert!(resp(207, None).check_common().is_ok());
+    }
+
+    #[test]
+    fn loopback_urls_are_recognised() {
+        for url in [
+            "http://localhost:8080/dav/",
+            "http://127.0.0.1/x",
+            "http://127.1.2.3:9/",
+            "http://[::1]:8080/",
+            "http://me@LOCALHOST/",
+        ] {
+            assert!(is_loopback_url(url), "{url}");
+        }
+        for url in [
+            "http://cloud.example.com/dav/",
+            "http://localhost.example.com/",
+            "http://10.0.0.2/",
+            "http://127.0.0.1.example.com/",
+            "localhost",
+        ] {
+            assert!(!is_loopback_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_authorization() {
+        let req = HttpRequest {
+            headers: vec![("Authorization".into(), "Bearer sl.secret".into())],
+            ..HttpRequest::default()
+        };
+        let shown = format!("{req:?}");
+        assert!(
+            !shown.contains("sl.secret") && shown.contains("<redacted>"),
+            "{shown}"
+        );
     }
 
     #[test]

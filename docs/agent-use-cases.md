@@ -168,9 +168,17 @@ With `CARGO_TARGET_DIR` outside the repository, also set
   and thresholds for the organon side: `max_chars`, the characters
   returned to the agent (each one is re-sent on every later turn), and
   `max_ms`.
+- Baselines are what an agent would type from the question: its words, or
+  the identifiers organon's call is given (both sides know the same), over
+  the whole repository (`grep -rI --exclude-dir=.git --exclude-dir=bench .`),
+  not directories picked because the answer is there. Both sides are scored
+  on the same facts (paths, code lines), never on organon's wording.
+  `git log` uses `--first-parent -m`, which lists the files of merge commits
+  too.
 - Search tasks use `mode: fts`, so results do not depend on the embedding
-  model, and `match: item_paths`, so only returned paths count as hits (the
-  repository's own docs and task files quote the expected paths).
+  model, and `match: item_paths`, so only paths count as hits on both sides:
+  organon's returned paths, and the file part of grep's `path:line:` output
+  (the repository's own docs quote the expected paths).
   `match: items` counts every string in the returned items (paths,
   matching lines, symbol bodies), unescaped.
 - `.organonignore` leaves `bench/tasks/` out of the index: the tasks quote
@@ -201,8 +209,9 @@ Tokens here are characters / 4.
 
 What it shows: organon wins where the answer needs the graph (transitive
 dependents, tests and commits in one call); `grep` is cheaper for a single
-keyword lookup. U8 has no `grep` equivalent: `git status` on a clean
-checkout shows nothing. `build_context` returns ~3.7 KB for a 3 000-char
+keyword lookup. (These baselines searched only the directories where the
+answers are; since the fairness pass below they search the whole
+repository.) `build_context` returns ~3.7 KB for a 3 000-char
 budget: the budget covers snippets, not the JSON around them.
 
 ### Live-agent findings (owner, 2026-12-18) and the tasks that track them
@@ -212,7 +221,7 @@ Claude Code (Sonnet 5.5, headless) with organon v1.4.66:
 - When grep is available, agents never call organon (0 of 8 runs on
   mfhub): MCP tools are deferred behind ToolSearch, grep is already loaded.
 - With organon forced, every task was right but costlier: 4 tasks, 1.2–5.7×
-  the cost, 3.5–4× the turns. `get_impact` answered the dependency question
+  the cost, 2.5–4× the turns. `get_impact` answered the dependency question
   in one call; everything else became `search_files` → `get_file_content`
   loops: search returns paths only, file reads came in 17–32K-char chunks,
   `explain` added 17K of previews, and every call is a turn that re-sends the
@@ -229,3 +238,35 @@ lands. Before (main at 61673f6, debug build):
 | T4 where `*.pem` patterns live | A | 1 / 567 / 0.75 (no lines) | 1 / 232 / 1.00 |
 | C read one function of `lib.rs` | C | 1 / 20 890 / 0.00 | 1 / 1 911 / 1.00 |
 | D hybrid search, `explain: true` | D | 1 / 8 322 / 1.00 | — |
+
+### Fair baselines (owner review item 9, 2026-12-18)
+
+The grep baselines had answers built in: they searched only the directories
+or file types the answer is in, and U8 and D expected organon's own words
+(`created`, `reasons`), so grep scored 0 by construction. Now the baselines
+use the question's words over the whole repository, and both sides are
+scored on the same facts. U8 expects a changed file path; D expects the two
+files that compute risk levels.
+
+Baselines before → after (calls / chars / recall; main at a93a587, debug
+build). Organon's numbers do not change.
+
+| Repo | Task | before | after |
+|---|---|---|---|
+| organon | U1 bm25 relevance | 1 / 63 / 1.00 | 1 / 214 / 1.00 |
+| organon | U2 impact of `ai/freshness.py` | 1 / 692 / 1.00 | 1 / 9 092 / 1.00 |
+| organon | U7 refresh budget | 1 / 577 / 1.00 | 1 / 21 456 / 1.00 |
+| organon | U8 what changed | 2 / 351 / 0.00 | 2 / 640 / 1.00 |
+| organon | T1 risk levels | 1 / 1 969 / 1.00 | 1 / 2 326 / 1.00 |
+| organon | T2 importers of `sensitive.py` | 1 / 104 / 1.00 | 1 / 248 / 1.00 |
+| organon | T3 CLI → bridge | 2 / 4 215 / 1.00 | 2 / 7 117 / 1.00 |
+| organon | C get_impact | 1 / 1 911 / 1.00 | 1 / 6 066 / 1.00 |
+| organon | D hybrid + explain | 1 / 133 / 0.00 | 1 / 661 / 1.00 |
+| itsdangerous | U1 signature expiry | 1 / 50 / 1.00 | 1 / 173 / 1.00 |
+| itsdangerous | U2 impact of `signer.py` | 1 / 6 469 / 0.67 | 1 / 17 095 / 0.67 |
+| itsdangerous | U8 what changed | 2 / 403 / 0.00 | 2 / 857 / 1.00 |
+
+grep still wins on single-keyword lookups (U1, T2, T4) and still misses
+transitive dependents (itsdangerous U2: `url_safe.py` reaches `signer.py`
+only through `serializer.py`).
+

@@ -184,6 +184,8 @@ impl<T: HttpTransport> ChangeSource for WebDavSource<T> {
                     version: etag,
                     size: entry.size,
                     modified_at: None,
+                    revision: None,
+                    author: None,
                 }));
             }
         }

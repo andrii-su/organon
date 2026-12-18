@@ -75,6 +75,26 @@ risk: high — 7 dependents, 3 direct
 
 **Same repo. The agent just stops guessing.**
 
+### When to use Organon, and when grep
+
+Measured with live agents (Claude Code, headless, this repository; details
+in [docs/agent-use-cases.md](docs/agent-use-cases.md#live-agent-findings-owner-2026-12-18-and-the-tasks-that-track-them)):
+
+- **Use Organon for what grep cannot answer:** what depends on a file
+  (`get_impact`: transitive and in-function imports, in one call), the
+  pre-edit brief (`prepare_edit`: dependents, tests, recent commits,
+  lifecycle, other worktrees changing the same file), change history, and
+  lifecycle.
+- **Use grep for plain text search for now.** With Organon forced for
+  everything, agents got the same answers at 1.2–5.7× the cost and 2.5–4× the
+  turns: `search_files` returned paths only, so every hit meant reading the
+  file. Matching lines in search results, a symbol lookup and
+  function-sized file reads are being added; this section changes when
+  they land.
+- Agents with both available tend to use grep alone: MCP tools are often
+  loaded on demand, grep is already there. Name the Organon tools you want
+  used in the agent's instructions (see [docs/agent-usage.md](docs/agent-usage.md)).
+
 ```text
 ┌────────────────────────────────────────────────────────┐
 │  LIFECYCLE       Born → Active → Dormant → Archived → Dead │
@@ -116,9 +136,12 @@ say so in `warnings`, and that index is built by the Python indexer, so a
 binary-only install searches only an index made elsewhere, e.g. by an indexer
 sidecar).
 
-Each pull request merged into `main` receives a SemVer patch release after CI
-and package smoke checks pass. The release tag points to a version-synchronized
-commit based on that merge; GitHub Releases and the Docker image are published
+A pull request labelled `release` gets a SemVer patch release when it is merged
+into `main` and CI and package smoke checks pass; merges without the label ship
+with the next release. To release `main` without a labelled merge, run the
+"Package smoke" workflow by hand with `release` checked; do the same if the
+label was added after the merge (it is read only when the release job starts). The release tag
+points to a version-synchronized commit based on that merge; GitHub Releases and the Docker image are published
 from the tag. Direct pushes to `main` do not create releases.
 The published binaries and image are checked against that tag and include
 verifiable build attestations; see [CI and release checks](docs/ci.md).
@@ -234,7 +257,8 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 | `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits |
 | `get_history` | Lifecycle and content-change history for a file |
 | `query_history_events` | File events, newest first, between UTC dates or since a time; cursor-paged |
-| `get_file_content` | Read file text or a line window; large files are capped (20k chars by default) with `next_start_line` |
+| `find_symbol` | Where a function, class, struct or type is defined: `file:line` and its body, test code last |
+| `get_file_content` | Read file text, a line window, or one definition (`symbol`); large files are capped (6k chars by default) with `next_start_line` and a hint |
 | `build_context` | Compact, ranked context pack for a task |
 | `find_duplicates` | Files sharing an identical content hash |
 | `list_by_lifecycle` | Files filtered by lifecycle state |
@@ -317,7 +341,7 @@ organon clean --dry-run
 organon archive --dry-run
 organon export --format json | csv | dot
 
-# ── Change sources (git refs, WebDAV/Nextcloud, S3) ────────────────
+# ── Change sources (git refs, WebDAV/Nextcloud, S3, Dropbox) ───────
 organon source list
 organon source sync [name]                 # mirror [[sources]] from config.toml
 

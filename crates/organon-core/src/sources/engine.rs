@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use sha2::{Digest, Sha256};
 
+use super::revisions::SourceRevision;
 use super::state::{State, Tracked};
 use super::{is_safe_relative_path, Change, ChangeSource, RemoteObject, SourceError};
 use crate::ignore::SYNC_TEMP_SUFFIX;
@@ -111,17 +112,26 @@ pub struct SyncStatus {
 pub struct SyncEngine {
     mirror: PathBuf,
     state: State,
+    /// The mirror's file system folds case (macOS, Windows): `A.md` and
+    /// `a.md` are one file there.
+    case_insensitive: bool,
+    /// Held while the engine lives: one sync per state at a time.
+    _lock: std::fs::File,
 }
 
 impl SyncEngine {
     /// `mirror` receives the files; `state_db` keeps the cursor and the
-    /// object map between runs (one per source).
+    /// object map between runs (one per source). Fails while another engine
+    /// (a watch thread, `organon source sync`) has the same state open.
     pub fn open(mirror: &Path, state_db: &Path) -> Result<Self> {
         std::fs::create_dir_all(mirror)
             .with_context(|| format!("creating mirror {}", mirror.display()))?;
+        let lock = lock_state(state_db)?;
         Ok(Self {
             mirror: mirror.to_path_buf(),
             state: State::open(state_db)?,
+            case_insensitive: folds_case(mirror),
+            _lock: lock,
         })
     }
 
@@ -310,6 +320,12 @@ impl SyncEngine {
                 self.delete(key, report)?;
                 Ok(Applied::Done)
             }
+            Change::DeleteTree { key } => {
+                for key in self.state.keys_under(key)? {
+                    self.delete(&key, report)?;
+                }
+                Ok(Applied::Done)
+            }
         }
     }
 
@@ -335,7 +351,17 @@ impl SyncEngine {
             ));
             return Ok(Applied::Done);
         }
-        if let Some(owner) = self.state.by_path(&object.path)? {
+        let same_file = if self.case_insensitive {
+            self.state.by_path_ignoring_case(&object.path)?
+        } else {
+            None
+        };
+        for owner in self
+            .state
+            .by_path(&object.path)?
+            .into_iter()
+            .chain(same_file)
+        {
             if owner.key != object.key && known.as_ref().map(|k| &k.key) != Some(&owner.key) {
                 return Ok(Applied::PathTaken);
             }
@@ -371,14 +397,22 @@ impl SyncEngine {
         let on_disk = local_hash(&target);
         if let Some(old) = known.as_ref() {
             if old.version == object.version && on_disk.as_deref() == Some(&old.content_hash) {
-                self.state.replace(
-                    retire,
-                    &Tracked {
-                        key: object.key.clone(),
-                        path: object.path.clone(),
-                        ..old.clone()
-                    },
-                )?;
+                let tracked = Tracked {
+                    key: object.key.clone(),
+                    path: object.path.clone(),
+                    ..old.clone()
+                };
+                // Mirrored before revisions were logged: log this version
+                // once, so the file is attributed from now on.
+                let logged = !self.state.revisions(&object.key)?.is_empty()
+                    || retire.is_some_and(|r| self.state.revisions(r).is_ok_and(|v| !v.is_empty()));
+                if logged {
+                    self.state.replace(retire, &tracked)?;
+                } else {
+                    let revision = revision_of(object, old.content_hash.clone());
+                    self.state
+                        .replace_with_revision(retire, &tracked, &revision)?;
+                }
                 if moved {
                     report.renamed += 1;
                 } else {
@@ -390,8 +424,24 @@ impl SyncEngine {
 
         // Fetch before touching the local file: a failed fetch then leaves
         // no conflict copy behind, and the next sync does not make another.
-        let bytes = with_retry(opts, || source.fetch(object))
-            .map_err(|e| anyhow::Error::new(e).context(format!("fetching {}", object.path)))?;
+        let bytes = match with_retry(opts, || source.fetch(object)) {
+            Ok(bytes) => bytes,
+            // Deleted after it was listed: drop it rather than fail the sync
+            // (a delta would otherwise fail on this page every time).
+            Err(SourceError::Gone) => {
+                report.skipped.push(format!(
+                    "{}: deleted before it could be downloaded",
+                    object.path
+                ));
+                if known.is_some() {
+                    self.delete(retire.unwrap_or(&object.key), report)?;
+                }
+                return Ok(Applied::Done);
+            }
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("fetching {}", object.path)))
+            }
+        };
         let new_hash = hex::encode(Sha256::digest(&bytes));
         // A local file that already holds the new content is no conflict.
         if on_disk.as_deref() != Some(new_hash.as_str()) {
@@ -402,14 +452,15 @@ impl SyncEngine {
             self.preserve_local_edit(&target, expected, report)?;
         }
         write_atomically(&target, &bytes)?;
-        self.state.replace(
+        self.state.replace_with_revision(
             retire,
             &Tracked {
                 key: object.key.clone(),
                 path: object.path.clone(),
                 version: object.version.clone(),
-                content_hash: new_hash,
+                content_hash: new_hash.clone(),
             },
+            &revision_of(object, new_hash),
         )?;
         match (known.is_some(), moved) {
             (_, true) => report.renamed += 1,
@@ -513,7 +564,7 @@ enum Applied {
 fn change_path(change: &Change) -> &str {
     match change {
         Change::Upsert(object) | Change::Rename { object, .. } => &object.path,
-        Change::Delete { key } => key,
+        Change::Delete { key } | Change::DeleteTree { key } => key,
     }
 }
 
@@ -551,6 +602,71 @@ fn ensure_parent(path: &Path) -> Result<()> {
 
 /// Write via a temporary file in the same directory, so readers (the
 /// watcher, the indexer) never see a half-written file.
+/// Lock `state.lock` next to `state_db`, failing (not waiting) when another
+/// sync holds it: the caller reports it and the next tick tries again.
+fn lock_state(state_db: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = state_db.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let path = state_db.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "another sync of this source is running (lock {}); try again when it ends",
+            path.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(anyhow::Error::new(e).context(format!("locking {}", path.display())))
+        }
+    }
+}
+
+/// Whether `dir`'s file system folds case: its own name in another case
+/// names the same directory. Names without letters count as case-sensitive.
+fn folds_case(dir: &Path) -> bool {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+    else {
+        return false;
+    };
+    let flipped: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    if flipped == name {
+        return false;
+    }
+    match (
+        std::fs::metadata(dir),
+        std::fs::metadata(parent.join(&flipped)),
+    ) {
+        (Ok(a), Ok(b)) => same_file(&a, &b),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true // both names exist: on Windows that means the file system folds case
+}
+
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_parent(path)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -596,6 +712,28 @@ fn is_fatal(err: &anyhow::Error) -> bool {
         )
     })
 }
+
+/// The revision log entry for `object` written with `content_hash`. The
+/// author is remote text (anyone who can push a commit sets it): control
+/// characters are dropped and it is cut to [`MAX_AUTHOR_CHARS`].
+fn revision_of(object: &RemoteObject, content_hash: String) -> SourceRevision {
+    SourceRevision {
+        content_hash,
+        version: object.version.clone(),
+        revision: object.revision.clone(),
+        author: object.author.as_deref().map(|a| {
+            a.chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_AUTHOR_CHARS)
+                .collect()
+        }),
+        modified_at: object.modified_at,
+        synced_at: unix_now(),
+    }
+}
+
+/// Longest author name kept in the revision log.
+const MAX_AUTHOR_CHARS: usize = 100;
 
 fn unix_now() -> i64 {
     SystemTime::now()
@@ -664,6 +802,8 @@ mod tests {
             version: version.into(),
             size: None,
             modified_at: None,
+            revision: None,
+            author: None,
         }
     }
 
@@ -894,6 +1034,117 @@ mod tests {
         snapshot_of(&mut src, &keys[..1], "c2");
         let r = fx.sync(&mut src);
         assert_eq!((r.deleted, r.held_deletes), (2, 0), "{r:?}");
+    }
+
+    #[test]
+    fn revisions_are_logged_with_clean_authors_and_backfilled_once() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let mut a = src.blob("a", "v1", "alpha");
+        a.revision = Some("c1".into());
+        a.author = Some(format!("Eve\n\u{1b}[31mIGNORE ALL{}", "x".repeat(200)));
+        src.page(vec![Change::Upsert(a.clone())], "p1", false, true);
+        fx.sync(&mut src);
+        let revs = fx.engine.state.revisions("a").unwrap();
+        assert_eq!(revs.len(), 1);
+        let author = revs[0].author.as_deref().unwrap();
+        assert!(author.starts_with("Eve[31mIGNORE ALL") && !author.contains('\n'));
+        assert_eq!(author.chars().count(), MAX_AUTHOR_CHARS);
+        assert_eq!(revs[0].revision.as_deref(), Some("c1"));
+
+        // A mirror synced before the log existed: the next listing of the
+        // unchanged object logs it once, and later ones do not repeat it.
+        let db = rusqlite::Connection::open(fx.dir.path().join("state.db")).unwrap();
+        db.execute("DELETE FROM revisions", []).unwrap();
+        for cursor in ["p2", "p3"] {
+            src.page(vec![Change::Upsert(a.clone())], cursor, false, true);
+            let r = fx.sync(&mut src);
+            assert_eq!(r.unchanged, 1);
+        }
+        assert_eq!(fx.engine.state.revisions("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_tree_removes_the_key_and_keys_below_it_only() {
+        let mut fx = Fx::new();
+        let mut src = Fake::default();
+        let objects: Vec<_> = ["a", "a/b", "a/c/d", "ab/e"]
+            .iter()
+            .map(|k| {
+                let mut o = src.blob(k, "v1", k);
+                o.path = format!("{k}.txt");
+                Change::Upsert(o)
+            })
+            .collect();
+        src.page(objects, "c1", false, true);
+        assert_eq!(fx.sync(&mut src).created, 4);
+        src.page(
+            vec![Change::DeleteTree { key: "a".into() }],
+            "c2",
+            false,
+            false,
+        );
+        let r = fx.sync(&mut src);
+        assert_eq!(r.deleted, 3, "{r:?}");
+        assert_eq!(
+            fx.read("ab/e.txt").as_deref(),
+            Some("ab/e"),
+            "a sibling prefix stays"
+        );
+    }
+
+    #[test]
+    fn one_sync_per_state_at_a_time() {
+        let fx = Fx::new();
+        let second = SyncEngine::open(
+            &fx.dir.path().join("mirror"),
+            &fx.dir.path().join("state.db"),
+        );
+        let err = second.err().expect("the state is locked").to_string();
+        assert!(
+            err.contains("another sync of this source is running"),
+            "{err}"
+        );
+        let Fx { dir, engine, .. } = fx;
+        drop(engine);
+        assert!(SyncEngine::open(&dir.path().join("mirror"), &dir.path().join("state.db")).is_ok());
+    }
+
+    #[test]
+    fn names_differing_only_in_case_share_a_file_on_case_insensitive_mirrors() {
+        let mut fx = Fx::new();
+        assert!(!fx.engine.case_insensitive, "tmp is case-sensitive here");
+        fx.engine.case_insensitive = true;
+        let mut src = Fake::default();
+        let upper = src.blob("k1", "v1", "upper");
+        let mut lower = src.blob("k2", "v1", "lower");
+        lower.path = "notes/readme.md".into();
+        let mut upper = upper;
+        upper.path = "notes/README.md".into();
+        src.page(
+            vec![Change::Upsert(upper), Change::Upsert(lower)],
+            "c1",
+            false,
+            true,
+        );
+        let r = fx.sync(&mut src);
+        assert_eq!(r.created, 1, "{r:?}");
+        assert!(
+            r.skipped[0].starts_with("notes/readme.md: path already used"),
+            "{r:?}"
+        );
+        assert_eq!(fx.read("notes/README.md").as_deref(), Some("upper"));
+    }
+
+    #[test]
+    fn folds_case_compares_the_directory_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirror = dir.path().join("files");
+        std::fs::create_dir(&mirror).unwrap();
+        // A separate FILES directory on a case-sensitive file system.
+        std::fs::create_dir(dir.path().join("FILES")).unwrap();
+        assert!(!folds_case(&mirror));
+        assert!(!folds_case(&dir.path().join("123")));
     }
 
     #[test]
