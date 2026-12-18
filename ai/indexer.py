@@ -25,12 +25,13 @@ from ai.common.ignore import is_ignored
 from ai.common.paths import default_db
 from ai.common.sensitive import is_sensitive, sensitive_reason
 from ai.embeddings.store import (
+    compact,
     delete_path_from_store,
     get_all_entries,
-    index_file,
+    index_files,
     update_path_in_store,
 )
-from ai.extractor.extract import extract_text
+from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS, extract_text
 from ai.freshness import file_hash, mark_no_text, no_text_map
 from ai.relations.extract import extract_relations
 from ai.relations.store import delete_relations_from, upsert_relations
@@ -39,6 +40,8 @@ from ai.routes.fastapi import discover_routes, replace_route_index
 logger = logging.getLogger(__name__)
 
 PACKAGE_NAME = "organon-ai"
+# Files embedded per model call and table write.
+VECTOR_BATCH = 16
 
 
 def indexer_version() -> str:
@@ -91,7 +94,14 @@ def get_entities(db_path: Path, path_prefixes: list[str] | None = None) -> list[
         conn.close()
 
 
+# Older versions stored only this many characters per file. A row of exactly
+# this length was most likely cut, so it is re-extracted once (no re-embedding).
+# A file whose text really is this long is re-read on every run; that is cheap.
+LEGACY_FTS_CHARS = 4000
+
+
 def get_fts_paths(db_path: Path, path_prefixes: list[str] | None = None) -> set[str]:
+    """Paths with a complete FTS row (rows cut by older versions excluded)."""
     prefixes = _normalize_prefixes(path_prefixes)
     scoped_where, scoped_params = _scoped_where(prefixes)
     # `closing` guarantees the connection is closed; the inner `conn` context
@@ -103,8 +113,8 @@ def get_fts_paths(db_path: Path, path_prefixes: list[str] | None = None) -> set[
             "path UNINDEXED, name, content)"
         )
         rows = conn.execute(
-            f"SELECT path FROM entities_fts WHERE 1=1{scoped_where}",
-            scoped_params,
+            f"SELECT path FROM entities_fts WHERE length(content) != ?{scoped_where}",
+            [LEGACY_FTS_CHARS, *scoped_params],
         ).fetchall()
     return {r["path"] for r in rows}
 
@@ -118,7 +128,7 @@ def update_fts(db_path: Path, path: str, name: str, text: str) -> None:
         conn.execute("DELETE FROM entities_fts WHERE path = ?", (path,))
         conn.execute(
             "INSERT INTO entities_fts(path, name, content) VALUES (?, ?, ?)",
-            (path, name, text[:4000]),
+            (path, name, text[:FTS_MAX_CHARS]),
         )
 
 
@@ -223,6 +233,28 @@ def reconcile_lancedb_paths(
     return reconciled
 
 
+def _flush_vectors(
+    pending: list[tuple[str, str, str]],
+    vectors_db_path: str | None,
+    indexed_pairs: set[tuple[str, str]],
+    stats: dict,
+) -> None:
+    """Embed and store the pending ``(path, text, hash)`` batch, then clear it."""
+    if not pending:
+        return
+    try:
+        index_files(list(pending), db_path=vectors_db_path)
+    except Exception as e:
+        logger.warning("error indexing %d file(s) (%s ...): %s", len(pending), pending[0][0], e)
+        stats["errors"] += len(pending)
+    else:
+        for path, _text, content_hash in pending:
+            indexed_pairs.add((path, content_hash))
+            logger.info("indexed: %s", path)
+        stats["indexed"] += len(pending)
+    pending.clear()
+
+
 def run_once(
     db_path: Path,
     *,
@@ -278,6 +310,7 @@ def run_once(
     }
 
     no_text = no_text_map(db_path)
+    pending: list[tuple[str, str, str]] = []
     for entity in entities:
         path = entity["path"]
         name = entity["name"]
@@ -318,8 +351,9 @@ def run_once(
             stats["skipped"] += 1
             continue
 
-        text = extract_text(path)
-        if not text or not text.strip():
+        text = extract_text(path, max_chars=FTS_MAX_CHARS)
+        # Judged on the embedded head, as before the longer FTS text.
+        if not text or not text[:MAX_CHARS].strip():
             logger.debug("skipped (no text): %s", path)
             stats["skipped"] += 1
             # Mark/cache only files that were actually read: an unreadable or
@@ -339,18 +373,12 @@ def run_once(
             stats["errors"] += 1
             continue
 
-        try:
-            if needs_vector:
-                index_file(path, text, content_hash, db_path=vectors_db_path)
-                indexed_pairs.add((path, content_hash))
-                stats["indexed"] += 1
-                logger.info("indexed: %s", path)
-            else:
-                logger.debug("vector up-to-date: %s", path)
-        except Exception as e:
-            logger.warning("error indexing %s: %s", path, e)
-            stats["errors"] += 1
-            continue
+        if needs_vector:
+            pending.append((path, text[:MAX_CHARS], content_hash))
+            if len(pending) >= VECTOR_BATCH:
+                _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
+        else:
+            logger.debug("vector up-to-date: %s", path)
 
         # Extract and store explicit import/reference relations
         try:
@@ -362,6 +390,12 @@ def run_once(
         except Exception as e:
             logger.debug("relation extraction failed for %s: %s", path, e)
 
+    _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
+    if stats["indexed"] or pruned_vectors:
+        try:
+            compact(vectors_db_path)
+        except Exception as e:
+            logger.warning("vector store compaction failed (non-fatal): %s", e)
     _index_routes(db_path, active_paths, prefixes)
     logger.info(
         "done: %d indexed, %d skipped, %d sensitive skipped, %d errors (total %d)",
@@ -388,9 +422,7 @@ def vector_coverage(db_path: Path, path_prefixes: list[str] | None = None) -> di
     Only entities without an up-to-date vector are read.
     """
     prefixes = _normalize_prefixes(path_prefixes)
-    entries = [
-        e for e in get_all_entries() if not prefixes or _path_in_scope(e["path"], prefixes)
-    ]
+    entries = [e for e in get_all_entries() if not prefixes or _path_in_scope(e["path"], prefixes)]
     indexed_pairs = {(e["path"], e["content_hash"]) for e in entries}
     pending = 0
     not_embeddable = 0

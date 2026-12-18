@@ -36,6 +36,14 @@ The HTTP transport is intentionally loopback-only because it has no built-in
 authentication. It listens on `127.0.0.1` by default and refuses non-loopback
 hosts; use stdio for local clients or add an authenticated gateway separately.
 
+### Python worker
+
+Semantic search, `build_context` and `get_file_content` call the Python layer.
+The server starts one Python worker on the first such call and reuses it, so
+the embedding model loads once per session instead of once per call. The worker
+exits after 10 minutes without requests and starts again on the next one; if it
+cannot start, each call runs Python once as before.
+
 ### Scope to a specific directory
 
 ```bash
@@ -76,7 +84,7 @@ Add this to your Claude Desktop `mcpServers` config:
 | `search_files` | Semantic + keyword search over indexed files |
 | `get_entity` | Retrieve a single entity (function, class, module, etc.) |
 | `get_graph` | Return graph edges for a file or entity |
-| `get_file_content` | Read file content from the graph store |
+| `get_file_content` | Read file text, whole or as a line window (`start_line`, `end_line`, `max_chars`); reports `truncated` and `next_start_line` |
 | `build_context` | Assemble a compact context pack for a task description |
 | `find_duplicates` | Identify exact duplicate groups |
 | `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime |

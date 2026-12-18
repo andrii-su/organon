@@ -1,4 +1,5 @@
 """Tests for ai/indexer.py — run_once logic."""
+
 import hashlib
 import os
 import sqlite3
@@ -9,9 +10,12 @@ from unittest.mock import patch
 import pytest
 
 from ai.embeddings.store import EMBED_DIM, _get_table, get_all_entries
+from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS
 from ai.indexer import (
+    LEGACY_FTS_CHARS,
     _readable_file,
     get_entities,
+    get_fts_paths,
     health_line,
     prune_fts,
     prune_vectors,
@@ -21,6 +25,7 @@ from ai.indexer import (
 )
 
 # ── fixtures ──────────────────────────────────────────────────────────────────
+
 
 @pytest.fixture
 def tmp_db(tmp_path):
@@ -43,10 +48,10 @@ def tmp_db(tmp_path):
     conn.executemany(
         "INSERT INTO entities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         [
-            ("1", "/src/main.py",    "main.py",    ".py", 100, 0, 0, 0, "active",   "hash_main",   None),
-            ("2", "/src/utils.py",   "utils.py",   ".py", 200, 0, 0, 0, "active",   "hash_utils",  None),
-            ("3", "/src/dead.py",    "dead.py",    ".py",  50, 0, 0, 0, "dead",     "hash_dead",   None),
-            ("4", "/src/nohash.py",  "nohash.py",  ".py",  10, 0, 0, 0, "active",   None,          None),
+            ("1", "/src/main.py", "main.py", ".py", 100, 0, 0, 0, "active", "hash_main", None),
+            ("2", "/src/utils.py", "utils.py", ".py", 200, 0, 0, 0, "active", "hash_utils", None),
+            ("3", "/src/dead.py", "dead.py", ".py", 50, 0, 0, 0, "dead", "hash_dead", None),
+            ("4", "/src/nohash.py", "nohash.py", ".py", 10, 0, 0, 0, "active", None, None),
         ],
     )
     conn.commit()
@@ -62,6 +67,7 @@ def test_health_line_reports_indexer_ok():
 
 
 # ── get_entities ──────────────────────────────────────────────────────────────
+
 
 def test_get_entities_excludes_dead(tmp_db):
     entities = get_entities(tmp_db)
@@ -97,13 +103,21 @@ def test_get_entities_scopes_to_path_prefix(tmp_db):
     assert paths == {"/src/main.py", "/src/utils.py"}
 
 
+@pytest.fixture(autouse=True)
+def no_compaction():
+    """Compaction would open the default vector store; tests assert calls instead."""
+    with patch("ai.indexer.compact") as compact:
+        yield compact
+
+
 # ── run_once ──────────────────────────────────────────────────────────────────
+
 
 def test_run_once_indexes_new_files(tmp_db, tmp_path):
     str(tmp_path / "vectors")
     with (
         patch("ai.indexer.extract_text", return_value="some content"),
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -111,7 +125,34 @@ def test_run_once_indexes_new_files(tmp_db, tmp_path):
         stats = run_once(tmp_db)
 
     assert stats["indexed"] == 2  # main.py + utils.py (dead and nohash excluded)
-    assert mock_index.call_count == 2
+    assert mock_index.call_count == 1  # one batch
+    assert [item[0] for item in mock_index.call_args.args[0]] == ["/src/main.py", "/src/utils.py"]
+
+
+def test_run_once_batches_vectors_and_compacts_once(tmp_db, no_compaction):
+    with (
+        patch("ai.indexer.VECTOR_BATCH", 1),
+        patch("ai.indexer.extract_text", return_value="some content"),
+        patch("ai.indexer.index_files") as mock_index,
+        patch("ai.indexer.get_all_entries", return_value=[]),
+        patch("ai.indexer.extract_relations", return_value=[]),
+        patch("ai.indexer.upsert_relations"),
+    ):
+        stats = run_once(tmp_db, vectors_db_path="vec")
+
+    assert mock_index.call_count == 2  # batch size 1
+    assert stats["indexed"] == 2
+    no_compaction.assert_called_once_with("vec")
+
+
+def test_run_once_without_writes_does_not_compact(tmp_db, no_compaction):
+    with (
+        patch("ai.indexer.extract_text", return_value=None),
+        patch("ai.indexer.get_all_entries", return_value=[]),
+    ):
+        run_once(tmp_db)
+
+    no_compaction.assert_not_called()
 
 
 def test_run_once_refreshes_route_index_even_without_vector_changes(tmp_db):
@@ -130,7 +171,7 @@ def test_run_once_refreshes_route_index_even_without_vector_changes(tmp_db):
 def test_run_once_skips_already_indexed(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch(
             "ai.indexer.get_all_entries",
             return_value=[{"path": "/src/main.py", "content_hash": "hash_main"}],
@@ -141,7 +182,7 @@ def test_run_once_skips_already_indexed(tmp_db):
         stats = run_once(tmp_db)
 
     # only utils.py should be indexed (main.py skipped)
-    indexed_paths = [c.args[0] for c in mock_index.call_args_list]
+    indexed_paths = [item[0] for c in mock_index.call_args_list for item in c.args[0]]
     assert "/src/main.py" not in indexed_paths
     assert "/src/utils.py" in indexed_paths
     assert stats["indexed"] == 1
@@ -150,7 +191,7 @@ def test_run_once_skips_already_indexed(tmp_db):
 def test_run_once_skips_no_text(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value=None),
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -165,7 +206,7 @@ def test_run_once_skips_no_text(tmp_db):
 def test_run_once_skips_empty_text(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="   \n  "),
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -178,7 +219,7 @@ def test_run_once_skips_empty_text(tmp_db):
 def test_run_once_counts_errors(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file", side_effect=RuntimeError("embed failed")),
+        patch("ai.indexer.index_files", side_effect=RuntimeError("embed failed")),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -193,7 +234,7 @@ def test_run_once_extracts_relations(tmp_db):
     fake_rels = [("/src/main.py", "/src/utils.py", "imports")]
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=fake_rels),
         patch("ai.indexer.upsert_relations") as mock_upsert,
@@ -209,9 +250,12 @@ def test_run_once_extracts_relations(tmp_db):
 def test_run_once_replaces_stale_outgoing_relations(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[]),
-        patch("ai.indexer.extract_relations", return_value=[("/src/main.py", "/src/utils.py", "imports")]),
+        patch(
+            "ai.indexer.extract_relations",
+            return_value=[("/src/main.py", "/src/utils.py", "imports")],
+        ),
     ):
         run_once(tmp_db)
 
@@ -225,7 +269,7 @@ def test_run_once_replaces_stale_outgoing_relations(tmp_db):
 
     with (
         patch("ai.indexer.extract_text", return_value="content changed"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch(
             "ai.indexer.get_all_entries",
             return_value=[
@@ -233,7 +277,10 @@ def test_run_once_replaces_stale_outgoing_relations(tmp_db):
                 {"path": "/src/utils.py", "content_hash": "hash_utils"},
             ],
         ),
-        patch("ai.indexer.extract_relations", return_value=[("/src/main.py", "/src/other.py", "imports")]),
+        patch(
+            "ai.indexer.extract_relations",
+            return_value=[("/src/main.py", "/src/other.py", "imports")],
+        ),
     ):
         run_once(tmp_db)
 
@@ -248,7 +295,7 @@ def test_run_once_replaces_stale_outgoing_relations(tmp_db):
 def test_run_once_returns_all_stat_keys(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="x"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -317,7 +364,9 @@ def _seed_vectors(path, rows):
 
 def _seed_fts(db, rows):
     conn = sqlite3.connect(str(db))
-    conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(path UNINDEXED, name, content)")
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS entities_fts USING fts5(path UNINDEXED, name, content)"
+    )
     conn.executemany(
         "INSERT INTO entities_fts(path, name, content) VALUES (?, ?, ?)",
         [(path, Path(path).name, "fixture") for path in rows],
@@ -334,7 +383,19 @@ def test_run_once_prunes_stale_sensitive_and_scoped_vectors(tmp_db, tmp_path):
     )
     conn.execute(
         "INSERT INTO entities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        ("6", "/other/outside.py", "outside.py", ".py", 10, 0, 0, 0, "active", "hash_outside", None),
+        (
+            "6",
+            "/other/outside.py",
+            "outside.py",
+            ".py",
+            10,
+            0,
+            0,
+            0,
+            "active",
+            "hash_outside",
+            None,
+        ),
     )
     conn.commit()
     conn.close()
@@ -353,7 +414,7 @@ def test_run_once_prunes_stale_sensitive_and_scoped_vectors(tmp_db, tmp_path):
 
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
     ):
@@ -382,7 +443,7 @@ def test_run_once_reconciles_renamed_vector_integration(tmp_db, tmp_path):
 
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
     ):
@@ -395,7 +456,7 @@ def test_run_once_reconciles_renamed_vector_integration(tmp_db, tmp_path):
 def test_run_once_updates_fts(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="Rust graph and SQLite index"),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -411,7 +472,7 @@ def test_run_once_updates_fts(tmp_db):
 def test_run_once_backfills_fts_when_vectors_already_exist(tmp_db):
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch(
             "ai.indexer.get_all_entries",
             return_value=[
@@ -432,6 +493,64 @@ def test_run_once_backfills_fts_when_vectors_already_exist(tmp_db):
     assert stats["indexed"] == 0
 
 
+def test_run_once_indexes_long_text_for_search_but_embeds_the_head(tmp_db):
+    long_text = "head " + "filler " * 10_000 + "deep_identifier_at_the_end"
+    with (
+        patch("ai.indexer.extract_text", return_value=long_text) as mock_extract,
+        patch("ai.indexer.index_files") as mock_index,
+        patch("ai.indexer.get_all_entries", return_value=[]),
+        patch("ai.indexer.extract_relations", return_value=[]),
+        patch("ai.indexer.upsert_relations"),
+    ):
+        run_once(tmp_db)
+
+    assert mock_extract.call_args.kwargs == {"max_chars": FTS_MAX_CHARS}
+    embedded = mock_index.call_args.args[0][0][1]
+    assert len(embedded) == MAX_CHARS
+    conn = sqlite3.connect(str(tmp_db))
+    found = conn.execute(
+        "SELECT path FROM entities_fts WHERE entities_fts MATCH 'deep_identifier_at_the_end'"
+    ).fetchall()
+    conn.close()
+    assert found, "text past the first 4000 characters must be searchable"
+
+
+def test_rows_cut_by_older_versions_are_extracted_again(tmp_db):
+    _seed_fts(tmp_db, [])
+    conn = sqlite3.connect(str(tmp_db))
+    conn.executemany(
+        "INSERT INTO entities_fts(path, name, content) VALUES (?, ?, ?)",
+        [("/src/main.py", "main.py", "x" * LEGACY_FTS_CHARS), ("/src/utils.py", "utils.py", "y")],
+    )
+    conn.commit()
+    conn.close()
+    assert get_fts_paths(tmp_db) == {"/src/utils.py"}
+
+    with (
+        patch("ai.indexer.extract_text", return_value="the full text, longer than before"),
+        patch("ai.indexer.index_files") as mock_index,
+        patch(
+            "ai.indexer.get_all_entries",
+            return_value=[
+                {"path": "/src/main.py", "content_hash": "hash_main"},
+                {"path": "/src/utils.py", "content_hash": "hash_utils"},
+            ],
+        ),
+        patch("ai.indexer.extract_relations", return_value=[]),
+        patch("ai.indexer.upsert_relations"),
+    ):
+        run_once(tmp_db)
+
+    assert mock_index.call_count == 0, "no re-embedding"
+    conn = sqlite3.connect(str(tmp_db))
+    content = conn.execute(
+        "SELECT content FROM entities_fts WHERE path = '/src/main.py'"
+    ).fetchone()[0]
+    conn.close()
+    assert content == "the full text, longer than before"
+    assert get_fts_paths(tmp_db) == {"/src/main.py", "/src/utils.py"}
+
+
 def test_run_once_scopes_to_path_prefix(tmp_db):
     conn = sqlite3.connect(str(tmp_db))
     conn.execute(
@@ -443,19 +562,20 @@ def test_run_once_scopes_to_path_prefix(tmp_db):
 
     with (
         patch("ai.indexer.extract_text", return_value="content"),
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
     ):
         stats = run_once(tmp_db, path_prefixes=["/src"])
 
-    indexed_paths = {call.args[0] for call in mock_index.call_args_list}
+    indexed_paths = {item[0] for call in mock_index.call_args_list for item in call.args[0]}
     assert indexed_paths == {"/src/main.py", "/src/utils.py"}
     assert stats["total"] == 2
 
 
 # ── reconcile_lancedb_paths ───────────────────────────────────────────────────
+
 
 def test_reconcile_updates_stale_path(tmp_db):
     """Lancedb entry whose path no longer exists in SQLite but hash matches a
@@ -485,7 +605,7 @@ def test_reconcile_updates_stale_path(tmp_db):
 def test_reconcile_skips_valid_paths(tmp_db):
     """Lancedb entries whose path is still present in SQLite are not touched."""
     ldb_entries = [
-        {"path": "/src/main.py",  "content_hash": "hash_main"},
+        {"path": "/src/main.py", "content_hash": "hash_main"},
         {"path": "/src/utils.py", "content_hash": "hash_utils"},
     ]
     with (
@@ -561,7 +681,7 @@ def test_reconcile_is_nonfatal_on_error(tmp_db):
     conn.close()
 
     ldb_entries = [
-        {"path": "/src/main.py",  "content_hash": "hash_main"},
+        {"path": "/src/main.py", "content_hash": "hash_main"},
         {"path": "/src/utils.py", "content_hash": "hash_utils"},
     ]
 
@@ -615,7 +735,9 @@ def _disk_entity_db(tmp_path, path, graph_hash):
         "created_at INTEGER, modified_at INTEGER, accessed_at INTEGER, lifecycle TEXT, "
         "content_hash TEXT, summary TEXT)"
     )
-    conn.execute("CREATE TABLE relationships (from_path TEXT, to_path TEXT, kind TEXT, created_at INTEGER)")
+    conn.execute(
+        "CREATE TABLE relationships (from_path TEXT, to_path TEXT, kind TEXT, created_at INTEGER)"
+    )
     conn.execute(
         "INSERT INTO entities VALUES ('1', ?, 'a.py', '.py', 3, 0, 0, 0, 'active', ?, NULL)",
         (str(path), graph_hash),
@@ -632,7 +754,7 @@ def test_run_once_stores_disk_hash_when_graph_is_behind(tmp_path):
     f.write_bytes(b"new")
     db = _disk_entity_db(tmp_path, f, "old")
     with (
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -640,7 +762,8 @@ def test_run_once_stores_disk_hash_when_graph_is_behind(tmp_path):
     ):
         run_once(db)
 
-    assert mock_index.call_args.args[2] == hashlib.sha256(b"new").hexdigest()
+    [(_path, _text, stored_hash)] = mock_index.call_args.args[0]
+    assert stored_hash == hashlib.sha256(b"new").hexdigest()
 
 
 def test_run_once_skips_when_disk_hash_already_indexed(tmp_path):
@@ -651,7 +774,7 @@ def test_run_once_skips_when_disk_hash_already_indexed(tmp_path):
     db = _disk_entity_db(tmp_path, f, "old")
     indexed = [{"path": str(f), "content_hash": hashlib.sha256(b"new").hexdigest()}]
     with (
-        patch("ai.indexer.index_file") as mock_index,
+        patch("ai.indexer.index_files") as mock_index,
         patch("ai.indexer.get_all_entries", return_value=indexed),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -669,8 +792,8 @@ def test_run_once_marks_no_text_files_and_skips_them_next_time(tmp_path):
     db = _disk_entity_db(tmp_path, f, hashlib.sha256(b"").hexdigest())
     reads = []
     with (
-        patch("ai.indexer.extract_text", side_effect=lambda p: reads.append(p) or ""),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.extract_text", side_effect=lambda p, **_: reads.append(p) or ""),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer._index_routes"),
     ):
@@ -693,7 +816,7 @@ def test_run_once_does_not_hash_files_already_indexed(tmp_path):
     hashed = []
     with (
         patch("ai.indexer.file_hash", side_effect=lambda p: hashed.append(p) or h),
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[{"path": str(f), "content_hash": h}]),
         patch("ai.indexer._index_routes"),
     ):
@@ -704,6 +827,7 @@ def test_run_once_does_not_hash_files_already_indexed(tmp_path):
 
 
 # ── vector coverage / no-text cache ───────────────────────────────────────────
+
 
 def test_vector_coverage_counts_files_without_text_as_not_embeddable(tmp_db):
     with (
@@ -778,7 +902,7 @@ def _run_with_cache(tmp_db, cache, readable=True):
     with (
         patch("ai.indexer._readable_file", return_value=readable),
         patch("ai.indexer.extract_text", return_value=None) as mock_extract,
-        patch("ai.indexer.index_file"),
+        patch("ai.indexer.index_files"),
         patch("ai.indexer.get_all_entries", return_value=[]),
         patch("ai.indexer.extract_relations", return_value=[]),
         patch("ai.indexer.upsert_relations"),
@@ -801,7 +925,9 @@ def test_run_once_rereads_file_when_content_hash_changes(tmp_db):
     cache: set = set()
     _run_with_cache(tmp_db, cache)
     with closing(sqlite3.connect(str(tmp_db))) as conn:
-        conn.execute("UPDATE entities SET content_hash = 'hash_main_v2' WHERE path = '/src/main.py'")
+        conn.execute(
+            "UPDATE entities SET content_hash = 'hash_main_v2' WHERE path = '/src/main.py'"
+        )
         conn.commit()
 
     _, reads = _run_with_cache(tmp_db, cache)

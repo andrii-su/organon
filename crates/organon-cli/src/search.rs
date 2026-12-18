@@ -206,17 +206,14 @@ pub fn search_entities(params: SearchParams) -> Result<SearchPage> {
 
     if matches!(params.mode, SearchMode::Fts | SearchMode::Hybrid) {
         let graph = Graph::open(params.db_path.to_string_lossy().as_ref())?;
-        let mut results = graph.fts_search(params.query, candidate_limit)?;
-        if let Some(prefix) = &path_prefix {
-            results.retain(|(path, _)| path.starts_with(prefix));
-        }
+        let results = graph.fts_search(params.query, path_prefix.as_deref(), candidate_limit)?;
         let weight = if matches!(params.mode, SearchMode::Hybrid) {
             0.3
         } else {
             1.0
         };
         for (path, rank) in results {
-            let normalized = 1.0 / (1.0 + rank.max(0.0));
+            let normalized = organon_core::graph::fts_relevance(rank);
             merged
                 .entry(path)
                 .and_modify(|entry| {
