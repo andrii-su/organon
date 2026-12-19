@@ -102,23 +102,46 @@ fn add_test_score(
     entry.1.insert(reason.to_string());
 }
 
+/// Extensions of source files that can be tests.
+const CODE_EXTENSIONS: &[&str] = &[
+    "py", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "rb", "php", "cs",
+    "swift", "c", "cc", "cpp",
+];
+
+/// Whether `path` looks like a test file: a source file (see
+/// [`CODE_EXTENSIONS`]) with a test name (`test_x.py`, `x_test.go`,
+/// `x.spec.ts`, `XTest.java`, `x_spec.rb`, Rust `tests.rs`), or a Rust file
+/// under `tests/` (Cargo integration tests have no naming rule). Fixtures,
+/// `conftest.py` and helpers in a `tests/` directory are not tests.
 pub fn is_likely_test_path(path: &str) -> bool {
-    let normalized = path.replace('\\', "/").to_lowercase();
-    let name = Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    normalized.contains("/tests/")
-        || normalized.contains("/test/")
-        || name.starts_with("test_")
-        || name.ends_with("_test.rs")
-        || name.ends_with("_tests.rs")
-        || name.ends_with(".test.ts")
-        || name.ends_with(".test.tsx")
-        || name.ends_with(".spec.ts")
-        || name.ends_with(".spec.tsx")
-        || name.ends_with(".test.js")
-        || name.ends_with(".spec.js")
+    let normalized = path.replace('\\', "/");
+    let file = Path::new(&normalized);
+    let (Some(stem), Some(ext)) = (
+        file.file_stem().and_then(|s| s.to_str()),
+        file.extension().and_then(|s| s.to_str()),
+    ) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    if !CODE_EXTENSIONS.contains(&ext.as_str()) {
+        return false;
+    }
+    let lower = stem.to_ascii_lowercase();
+    let in_tests_dir = normalized
+        .to_ascii_lowercase()
+        .split('/')
+        .rev()
+        .skip(1)
+        .any(|dir| dir == "tests");
+    lower.starts_with("test_")
+        || lower.ends_with("_test")
+        || lower.ends_with("_tests")
+        || lower.ends_with(".test")
+        || lower.ends_with(".spec")
+        || (ext == "rb" && lower.ends_with("_spec"))
+        || (matches!(ext.as_str(), "java" | "kt" | "cs" | "swift")
+            && (stem.ends_with("Test") || stem.ends_with("Tests")))
+        || (ext == "rs" && (lower == "tests" || in_tests_dir))
 }
 
 fn path_contains_stem(path: &str, stem: &str) -> bool {
@@ -155,10 +178,35 @@ mod tests {
 
     #[test]
     fn test_path_heuristics_match_common_conventions() {
-        assert!(is_likely_test_path("/repo/tests/test_indexer.py"));
-        assert!(is_likely_test_path("/repo/src/foo_test.rs"));
-        assert!(is_likely_test_path("/repo/web/foo.spec.ts"));
-        assert!(!is_likely_test_path("/repo/src/foo.rs"));
+        for test in [
+            "/repo/tests/test_indexer.py",
+            "/repo/pkg/indexer_test.py",
+            "/repo/src/foo_test.rs",
+            "/repo/src/sources/webdav/tests.rs",
+            "/repo/crates/cli/tests/source_cli.rs",
+            "/repo/web/foo.spec.ts",
+            "/repo/web/foo.test.jsx",
+            "/repo/svc/handler_test.go",
+            "/repo/src/test/java/a/ParserTest.java",
+            "/repo/spec/user_spec.rb",
+            "C:\\repo\\tests\\test_a.py",
+        ] {
+            assert!(is_likely_test_path(test), "{test}");
+        }
+        for not_test in [
+            "/repo/src/foo.rs",
+            "/repo/tests/conftest.py",
+            "/repo/tests/helpers.py",
+            "/repo/tests/fixtures/schema.sql",
+            "/repo/tests/fixtures/config.yml",
+            "/repo/tests/data/test_cases.json",
+            "/repo/test/README.md",
+            "/repo/src/contest.py",
+            "/repo/src/Latest.java",
+            "/repo/tests",
+        ] {
+            assert!(!is_likely_test_path(not_test), "{not_test}");
+        }
         assert!(path_contains_stem("/repo/tests/foo_test.rs", "foo"));
         assert!(path_contains_stem("/repo/tests/test_foo.py", "foo"));
     }
