@@ -274,3 +274,64 @@ grep still wins on single-keyword lookups (U1, T2, T4) and still misses
 transitive dependents (itsdangerous U2: `url_safe.py` reaches `signer.py`
 only through `serializer.py`).
 
+
+### Live-agent re-run after asks A–C (2026-12-19)
+
+The owner's ask: once A–C were merged, re-run organon against grep with the
+same facts and the same agent model. `tools/live_bench.py` runs Claude Code
+headless (`claude -p`, Sonnet 5.5, `--setting-sources project`, a strict
+MCP config per arm) on T1–T4 in a copy of `main` at 3e8b177. The copy has
+`bench/` and the two docs that quote the answers removed, and is indexed
+with `main`'s indexer. Each task runs 3 times per arm. An answer is scored on
+the files and functions it names (the regexes in the script). Arms:
+
+- **grep:** no MCP server.
+- **main:** organon on `main`, with grep still available.
+- **instr:** the same, plus #312's routing instructions.
+- **forced:** organon (#312) with Bash, Grep and Glob disallowed; Read is
+  allowed. This matches the owner's earlier "organon forced" runs.
+
+The total cost for 48 runs was $2.04.
+
+| Arm | runs | recall | turns | input tokens | output tokens | cost $ | runs calling organon |
+|---|---|---|---|---|---|---|---|
+| grep | 12 | 1.00 | 3.6 | 85,939 | 809 | 0.038 | 0/12 |
+| main | 12 | 0.96 | 3.4 | 81,877 | 807 | 0.032 | 0/12 |
+| instr | 12 | 1.00 | 3.2 | 78,441 | 780 | 0.033 | 0/12 |
+| forced | 12 | 0.92 | 3.3 | 69,155 | 672 | 0.067 | 12/12 |
+
+| Task | grep | main | instr | forced |
+|---|---|---|---|---|
+| T1 | 1.00 / 4.7 / $0.043 | 0.83 / 3.7 / $0.034 | 1.00 / 3.0 / $0.029 | 1.00 / 3.7 / $0.073 |
+| T2 | 1.00 / 2.3 / $0.026 | 1.00 / 2.0 / $0.017 | 1.00 / 2.0 / $0.022 | 1.00 / 4.0 / $0.060 |
+| T3 | 1.00 / 4.3 / $0.051 | 1.00 / 4.7 / $0.049 | 1.00 / 4.3 / $0.048 | 0.67 / 3.3 / $0.079 |
+| T4 | 1.00 / 3.0 / $0.031 | 1.00 / 3.3 / $0.029 | 1.00 / 3.7 / $0.032 | 1.00 / 2.3 / $0.056 |
+
+Cells in the second table are recall / turns / cost. Input tokens include
+cache reads and writes.
+
+What it shows:
+
+- **When grep is available, agents never call organon:** 0 of 36 runs,
+  including all 12 with #312's instructions in the system prompt. For these
+  lookups grep answers in 1–4 calls, so the agent has no reason to look
+  further. The instructions alone do not change that.
+- **Correctness:** forced organon scores 0.92. Two of the three T3 runs
+  traced the CLI to `ai.bridge` but did not name the Python handler
+  `search_fresh`.
+- **A–C cut the forced cost sharply.** In the owner's earlier forced run, T1
+  cost $0.34 and took 17 turns, against $0.06 and 4 turns for grep. Now it
+  costs $0.073 and takes 3.7 turns, against $0.043 and 4.7 turns. The
+  setups differ (the owner's runs used another checkout and harness), so
+  read this as direction, not an exact ratio.
+- **Forced is still ~1.8× grep's cost with fewer turns, because of cache
+  writes.** One forced T2 run wrote 7,233 cache tokens against 1,927 for
+  grep; at 1-hour caching a written token costs about 20× a read one. The
+  extra writes come from organon's tool schemas, which ToolSearch loads
+  mid-session (the 18 tools total 44.7k characters of JSON, 31k of it
+  `outputSchema`; whether the client sends `outputSchema` to the model is
+  unverified). Two of the 12 forced runs also started a subagent.
+
+Next, in order: smaller tool schemas (they are paid on every session that
+loads them), and live tasks where grep is weak (transitive dependents, tests
+for a file, history), which these four lookups do not cover.
