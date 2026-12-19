@@ -248,7 +248,7 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 
 | Tool | Description |
 |---|---|
-| `search_files` | Semantic, FTS, or hybrid search with metadata filters |
+| `search_files` | Semantic, FTS, or hybrid search with metadata filters; each hit carries its best matching lines with line numbers (`grep -n -C2` style, `paths_only` to skip) |
 | `query_files` | Paged, explained file candidates for endpoints, functionality, and models |
 | `search_similar` | Find files similar to a given file (vector) |
 | `get_entity` | Full metadata and lifecycle state for a path |

@@ -81,7 +81,7 @@ Add this to your Claude Desktop `mcpServers` config:
 
 | Tool | What it does |
 |---|---|
-| `search_files` | Semantic + keyword search over indexed files |
+| `search_files` | Semantic + keyword search over indexed files; hits carry matching lines with line numbers and 2 lines of context |
 | `get_entity` | Retrieve a single entity (function, class, module, etc.) |
 | `get_graph` | Return graph edges for a file or entity |
 | `find_symbol` | Definitions of one identifier (`name`, optional `kind`, `path_prefix`, `limit`): path, line and body (up to 120 lines or 6,000 chars), test code last. Rust, Python, JS/TS, Go and Kotlin; elsewhere only keyword definitions such as `class` |
@@ -102,7 +102,10 @@ Add this to your Claude Desktop `mcpServers` config:
 2. Run `organon index` to build vector embeddings.
 3. Connect Claude Desktop or Cursor using the MCP config above.
 4. The agent then works through the MCP tools:
-   - `search_files` to find relevant code.
+   - `search_files` to find relevant code. Use `mode: "fts"` for identifiers
+     and exact words. Each hit lists its best matching lines (`180:fn x`,
+     context as `179-...`), so open a file only when you need more than
+     those lines; pass `paths_only: true` when you only want file names.
    - `get_entity` and `get_graph` to understand entry points and dependencies.
    - `find_symbol` when you know the name of a function or class: its
      definition in one call, instead of a search and a whole-file read.
