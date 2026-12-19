@@ -175,6 +175,10 @@ With `CARGO_TARGET_DIR` outside the repository, also set
   on the same facts (paths, code lines), never on organon's wording.
   `git log` uses `--first-parent -m`, which lists the files of merge commits
   too.
+- Organon's characters are counted with the repository root written as `.`
+  (its answers carry absolute paths; a long checkout path added ~1,000
+  characters per task, so limits passed in CI and failed in a worktree).
+  Returning relative paths would save agents those tokens for real.
 - Search tasks use `mode: fts`, so results do not depend on the embedding
   model, and `match: item_paths`, so only paths count as hits on both sides:
   organon's returned paths, and the file part of grep's `path:line:` output

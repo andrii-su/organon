@@ -13,6 +13,13 @@ is the better choice, and how to load deferred tools in Claude Code. Clients
 that show server instructions to the model (Claude Code does) get ~750 more
 characters of context per session.
 
+## run_saved_query, query_files: fallback warning (#308)
+
+Added `warnings` (left out when empty) to `run_saved_query` and
+`query_files` answers. Without the Python layer, a saved vector or hybrid
+search and `query_files` semantic candidates run as full-text search; the
+warning now says so, as `search_files` already did.
+
 ## search_files: smaller explanations (#294)
 
 Contract change in `search_files`, `search_similar` and `run_saved_query` hits:

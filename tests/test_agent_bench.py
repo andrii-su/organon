@@ -10,6 +10,7 @@ from tools.agent_bench import (
     MATCHERS,
     Measure,
     Result,
+    chars_read,
     check,
     item_paths,
     item_text,
@@ -118,6 +119,12 @@ def test_item_text_collects_every_string_of_the_items_unescaped():
 def test_substitute_replaces_the_repo_placeholder_everywhere():
     value = {"path": "{repo}/a.py", "list": ["{repo}"], "n": 3}
     assert substitute(value, "/r") == {"path": "/r/a.py", "list": ["/r"], "n": 3}
+
+
+def test_chars_are_counted_with_the_repo_root_as_a_dot():
+    text = '{"path":"/home/me/long/worktree/repo/src/a.rs"}'
+    assert chars_read(text, "/home/me/long/worktree/repo") == len('{"path":"./src/a.rs"}')
+    assert chars_read(text, None) == len(text)
 
 
 def test_baseline_counts_only_paths_for_item_paths_tasks(tmp_path: Path):

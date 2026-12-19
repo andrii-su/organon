@@ -6,9 +6,10 @@
 //! session scope to keep the answer short.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
-use organon_core::{git, related};
+use organon_core::{elsewhere, git, related};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,9 @@ use crate::McpService;
 const IMPACT_DEPTH: u8 = 3;
 /// Commits listed by default.
 const DEFAULT_COMMITS: usize = 3;
+/// Time for checking other worktrees for uncommitted changes to the file
+/// (after the repository-wide git calls; see `changes_elsewhere`).
+const ELSEWHERE_BUDGET: Duration = Duration::from_millis(300);
 /// Default and maximum length of each path list.
 pub const DEFAULT_LIST: usize = 10;
 const MAX_LIST: usize = 50;
@@ -53,6 +57,11 @@ pub struct PrepareEditResponse {
     pub tests: Vec<RelatedTest>,
     /// Newest commits touching the file (empty outside git).
     pub commits: Vec<Commit>,
+    /// Other worktrees and unmerged branches changing the same file
+    /// (likely merge conflicts), uncommitted ones first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<ElsewhereChange>,
+
     /// The change source this file is mirrored from, with the newest synced
     /// revision and its author. Edit at the source: a sync replaces local
     /// edits (keeping them as a `.conflict-*` copy).
@@ -95,6 +104,41 @@ impl From<git::CommitInfo> for Commit {
             author: c.author,
             date: c.date,
             subject: c.subject,
+        }
+    }
+}
+
+/// Another line of work changing the same file.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ElsewhereChange {
+    /// Branch, without the remote prefix when a local copy exists.
+    pub branch: String,
+    /// Worktree where the branch is checked out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Uncommitted state of the file there: modified, added, deleted, ...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncommitted: Option<String>,
+    /// Minutes since the file was written in that worktree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes_ago: Option<u64>,
+    /// Commits touching the file on the branch and not in ours.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub commits: usize,
+    /// The newest of those commits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<Commit>,
+}
+
+impl From<elsewhere::Change> for ElsewhereChange {
+    fn from(c: elsewhere::Change) -> Self {
+        Self {
+            branch: c.branch,
+            worktree: c.worktree.map(|w| w.display().to_string()),
+            uncommitted: c.uncommitted,
+            minutes_ago: c.minutes_ago,
+            commits: c.commits,
+            last: c.last.map(Commit::from),
         }
     }
 }
@@ -155,11 +199,17 @@ impl McpService {
             .take(limit)
             .collect();
 
+        let found = elsewhere::changes_elsewhere(
+            Path::new(&path),
+            self.config.agents.elsewhere_window_days,
+            ELSEWHERE_BUDGET,
+        );
         let source = self
             .mirrored_file(&path)
             .as_ref()
             .and_then(crate::SourceInfo::from_mirrored);
         let mut warnings = impact.warnings;
+        warnings.extend(elsewhere::conflict_warning(&found));
         if let Some(source) = &source {
             warnings.push(format!(
                 "mirrored from source {} ({}): the next sync replaces local edits, \
@@ -184,6 +234,12 @@ impl McpService {
             commits: git::recent_commits(Path::new(&path), DEFAULT_COMMITS)
                 .into_iter()
                 .map(Commit::from)
+                .collect(),
+            elsewhere: found
+                .changes
+                .into_iter()
+                .take(limit)
+                .map(ElsewhereChange::from)
                 .collect(),
             source,
             warnings,
