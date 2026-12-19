@@ -183,6 +183,10 @@ With `CARGO_TARGET_DIR` outside the repository, also set
   model, and `match: item_paths`, so only paths count as hits on both sides:
   organon's returned paths, and the file part of grep's `path:line:` output
   (the repository's own docs quote the expected paths).
+- Task D is the one hybrid task, with the real model. It failed recall
+  until files were embedded in chunks: `crates/organon-mcp/src/lib.rs` had
+  one vector of its first ~512 tokens (imports), scored 0.017 for "impact
+  risk level" and fell out of the top 10. Its best chunk now ranks it 2nd.
   `match: items` counts every string in the returned items (paths,
   matching lines, symbol bodies), unescaped.
 - `.organonignore` leaves `bench/tasks/` out of the index: the tasks quote
