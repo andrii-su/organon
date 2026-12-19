@@ -4,14 +4,14 @@ Changes that MCP clients and scripts can see: fields added, dropped or
 changed in tool answers, CLI output, config. Entries name the pull request;
 the first release (`vX.Y.Z` tag) after its merge contains it.
 
-## MCP server instructions: when to use organon instead of grep (PR pending)
+## MCP server instructions: when to use organon instead of grep (#312)
 
 The `instructions` in the initialize answer were one generic sentence. They
 now list which tool answers which question (`prepare_edit`, `get_impact`,
 `find_symbol`, `get_file_content` with `symbol`, `search_files`), when grep
 is the better choice, and how to load deferred tools in Claude Code. Clients
 that show server instructions to the model (Claude Code does) get ~750 more
-characters of context per session.
+characters of context per session. `search_files` is described as returning matching lines (#298).
 
 ## run_saved_query, query_files: fallback warning (#308)
 
