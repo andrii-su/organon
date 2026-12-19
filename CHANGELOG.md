@@ -7,8 +7,9 @@ the first release (`vX.Y.Z` tag) after its merge contains it.
 ## Vector search: files are embedded in chunks (PR pending)
 
 - Vector and hybrid search now see a whole file, not its first ~512
-  tokens: each file is embedded as chunks of 600–1,500 characters, cut at
-  blank lines (up to 96 per file, roughly 100,000 characters), and a hit
+  tokens: each file is embedded as chunks of up to 1,500 characters,
+  preferably cut at blank lines (up to 96 per file, roughly 100,000
+  characters), and a hit
   scores as its best chunk. A topic deep inside a large file is now found.
   Hits' `text_preview` (used by `build_context`) is the start of that chunk.
 - Re-indexing an edited file embeds only the chunks the edit changed
@@ -17,8 +18,9 @@ the first release (`vX.Y.Z` tag) after its merge contains it.
 - `search_similar` compares files by the mean of their chunk vectors.
 - Upgrade: the old one-vector-per-file table is dropped, and the next
   `organon index` embeds every file again. Until it has run, vector search
-  returns nothing and hybrid search is full-text only. Indexing embeds more
-  text (about 6× for this repository) and the vector store grows with it.
+  sees only the files that query-time refresh has embedded (up to 50 per
+  query), and the first searches are slower. Indexing embeds more text
+  (about 6× for this repository) and the vector store grows with it.
 
 ## search_files: smaller explanations (#294)
 

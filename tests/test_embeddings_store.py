@@ -15,7 +15,7 @@ class FakeQuery:
     def __init__(self, table):
         self.table = table
 
-    def where(self, expression):
+    def where(self, expression, **_kwargs):
         self.table.filters.append(expression)
         return self
 
@@ -113,9 +113,13 @@ def test_search_by_path_and_update_escape_quotes(monkeypatch):
     path = "/tmp/it's indexed.rs"
 
     store.search_by_path(path, db_path="unused")
-    assert table.filters == [store._where_equals("path", path)]
+    assert table.filters == [
+        store._where_equals("path", path),
+        f"NOT ({store._where_equals('path', path)})",
+    ]
 
     assert store.update_path_in_store(path, "/tmp/new.rs", db_path="unused")
+    assert table.deletes == [store._where_equals("path", "/tmp/new.rs")]
     assert table.updates == [(store._where_equals("path", path), {"path": "/tmp/new.rs"})]
 
 
@@ -376,3 +380,47 @@ def test_the_one_vector_per_file_table_is_dropped(tmp_path):
     db.open_table(store.TABLE_NAME)
     with pytest.raises(ValueError, match="not found"):
         db.open_table(store.LEGACY_TABLE_NAME)
+
+
+def _seed_vectors(vec_dir, rows):
+    store._get_table(str(vec_dir)).add(
+        [
+            {"path": p, "content_hash": p, "text_preview": p, "vector": v, "indexed_at": 1}
+            for p, v in rows
+        ]
+    )
+
+
+def _near(weight: float) -> list[float]:
+    """Unit vector at an angle from NEAR: smaller weight, farther away."""
+    return [weight, (1 - weight**2) ** 0.5] + [0.0] * (store.EMBED_DIM - 2)
+
+
+def test_a_file_with_many_matching_chunks_leaves_room_for_other_files(monkeypatch, tmp_path):
+    big = [("/repo/big.md", NEAR)] * store.MAX_CHUNKS
+    others = [(f"/repo/f{i}.md", _near(0.9 - i / 100)) for i in range(10)]
+    _seed_vectors(tmp_path / "vec", big + others)
+    monkeypatch.setattr(store, "embed_text", lambda _q: NEAR)
+
+    hits = store.search("q", limit=10, db_path=str(tmp_path / "vec"))
+
+    assert [h["path"] for h in hits] == ["/repo/big.md"] + [p for p, _v in others[:9]]
+
+
+def test_similar_files_to_a_large_file_are_not_crowded_out_by_its_chunks(tmp_path):
+    seed = [("/repo/seed.rs", NEAR)] * store.MAX_CHUNKS
+    others = [(f"/repo/f{i}.rs", _near(0.9 - i / 100)) for i in range(12)]
+    _seed_vectors(tmp_path / "vec", seed + others)
+
+    similar = store.search_by_path("/repo/seed.rs", limit=10, db_path=str(tmp_path / "vec"))
+
+    assert [h["path"] for h in similar] == [p for p, _v in others[:10]]
+
+
+def test_renaming_onto_an_embedded_path_keeps_one_set_of_chunks(tmp_path):
+    _seed_vectors(tmp_path / "vec", [("/old.rs", NEAR)] * 3 + [("/new.rs", FAR)] * 2)
+
+    assert store.update_path_in_store("/old.rs", "/new.rs", db_path=str(tmp_path / "vec"))
+
+    rows = store._get_table(str(tmp_path / "vec")).search().limit(100).to_list()
+    assert sorted(r["content_hash"] for r in rows) == ["/old.rs"] * 3

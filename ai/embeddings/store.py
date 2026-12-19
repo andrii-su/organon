@@ -124,7 +124,10 @@ def _get_table(db_path: str | None = None):
             "again, in chunks, on the next index run",
             LEGACY_TABLE_NAME,
         )
-        db.drop_table(LEGACY_TABLE_NAME)
+        try:
+            db.drop_table(LEGACY_TABLE_NAME)
+        except ValueError:
+            logger.debug("legacy table already dropped by another process")
         return table
 
 
@@ -180,6 +183,13 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 
 def embed_text(text: str) -> list[float]:
     return embed_texts([text])[0]
+
+
+def _where_all(predicates: list[str]) -> str:
+    """AND of predicates; a single predicate is returned unchanged."""
+    if len(predicates) == 1:
+        return predicates[0]
+    return " AND ".join(f"({p})" for p in predicates)
 
 
 def _where_any(predicates: list[str]) -> str:
@@ -329,20 +339,36 @@ def _vector_query(
 ) -> list[dict[str, Any]]:
     """Nearest rows to ``vector``: one per path (newest), scoped, as result dicts.
 
-    The scope is a prefilter, so a small scope inside a large index still gets
-    its own nearest rows (filtering the global nearest rows afterwards could
-    leave none). Fetches ``CHUNK_FANOUT`` rows per wanted file, plus one file
-    for the excluded path, since a file's chunks collapse into one hit.
+    The scope and the excluded path are prefilters, so a small scope inside a
+    large index still gets its own nearest rows, and a large excluded file's
+    chunks cannot fill the fetch. A file's chunks collapse into one hit, so
+    the fetch doubles (from ``CHUNK_FANOUT`` rows per wanted file, up to
+    ``MAX_CHUNKS``) until it holds ``limit`` files or the table runs out.
     """
-    fetch_limit = (limit + (1 if exclude else 0)) * CHUNK_FANOUT
-    query = table.search(vector)
+    predicates = []
     if path_prefix:
-        query = query.where(_where_path_starts_with(path_prefix), prefilter=True)
-    results = query.limit(fetch_limit).to_list()
+        predicates.append(_where_path_starts_with(path_prefix))
     if exclude is not None:
-        results = [r for r in results if r["path"] != exclude]
-    if path_prefix:
-        results = [r for r in results if r["path"].startswith(path_prefix)]
+        predicates.append(f"NOT ({_where_equals('path', exclude)})")
+    fetch_limit = max(limit, 1) * CHUNK_FANOUT
+    while True:
+        query = table.search(vector)
+        if predicates:
+            query = query.where(_where_all(predicates), prefilter=True)
+        fetched = query.limit(fetch_limit).to_list()
+        results = [
+            r
+            for r in fetched
+            if r["path"] != exclude and (not path_prefix or r["path"].startswith(path_prefix))
+        ]
+        rows = _newest_per_path(results)
+        if (
+            len(rows) >= limit
+            or len(fetched) < fetch_limit
+            or fetch_limit >= max(limit, 1) * MAX_CHUNKS
+        ):
+            break
+        fetch_limit *= 2
     return [
         {
             "path": r["path"],
@@ -350,7 +376,7 @@ def _vector_query(
             "text_preview": r["text_preview"],
             "content_hash": r["content_hash"],
         }
-        for r in _newest_per_path(results)[:limit]
+        for r in rows[:limit]
     ]
 
 
@@ -454,10 +480,15 @@ def _mean_vector(vectors: list[list[float]]) -> list[float]:
 def update_path_in_store(old_path: str, new_path: str, db_path: str | None = None) -> bool:
     """Update the path field of every lancedb row (chunk) whose path == old_path.
 
+    Rows already stored for ``new_path`` (a search refresh may have embedded
+    it) are removed first: two sets of chunks for one path would never be
+    cleaned up, since the path's hash already matches.
     Returns True if the update succeeded, False otherwise.
     """
     try:
         table = _get_table(db_path)
+        if new_path != old_path:
+            table.delete(_where_equals("path", new_path))
         table.update(where=_where_equals("path", old_path), values={"path": new_path})
         logger.debug("update_path_in_store: %s → %s", old_path, new_path)
         return True

@@ -301,8 +301,8 @@ def run_once(
     if no_text_cache is not None:
         no_text_cache.intersection_update((e["path"], e["content_hash"]) for e in entities)
     logger.info("indexing %d entities from graph", len(entities))
-    # Track (path, content_hash) pairs, not bare hashes: index_file stores one
-    # row per path, so identical content at two paths must each be embedded.
+    # Track (path, content_hash) pairs, not bare hashes: index_file stores the
+    # chunks of each path, so identical content at two paths must each be embedded.
     # Keying on hash alone would skip the second path and break scoped search.
     indexed_pairs = {(e["path"], e["content_hash"]) for e in vector_entries}
     fts_paths = get_fts_paths(db_path, prefixes)
