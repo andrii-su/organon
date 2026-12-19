@@ -84,8 +84,6 @@
    "baseline": ["grep -rI --exclude-dir=.git --exclude-dir=bench -l -i -e impact -e risk ."],
    "expect": ["crates/organon-mcp/src/lib.rs", "crates/organon-cli/src/graph_cmds.rs"],
    "max_chars": 4000,
-   "max_ms": 5000,
-   "xfail": "hybrid ranks crates/organon-mcp/src/lib.rs (4,000+ lines, where MCP computes risk levels) below 10 smaller files; fts finds it",
-   "xfail_checks": ["recall"]}
+   "max_ms": 5000}
  ]
 }

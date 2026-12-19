@@ -301,8 +301,8 @@ def run_once(
     if no_text_cache is not None:
         no_text_cache.intersection_update((e["path"], e["content_hash"]) for e in entities)
     logger.info("indexing %d entities from graph", len(entities))
-    # Track (path, content_hash) pairs, not bare hashes: index_file stores one
-    # row per path, so identical content at two paths must each be embedded.
+    # Track (path, content_hash) pairs, not bare hashes: index_file stores the
+    # chunks of each path, so identical content at two paths must each be embedded.
     # Keying on hash alone would skip the second path and break scoped search.
     indexed_pairs = {(e["path"], e["content_hash"]) for e in vector_entries}
     fts_paths = get_fts_paths(db_path, prefixes)
@@ -380,7 +380,7 @@ def run_once(
             continue
 
         if needs_vector:
-            pending.append((path, text[:MAX_CHARS], content_hash))
+            pending.append((path, text, content_hash))
             if len(pending) >= VECTOR_BATCH:
                 _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
         else:
@@ -436,9 +436,7 @@ def _backfill_relations(
     except Exception as e:
         logger.debug("relations version check failed: %s", e)
         return
-    pending = [
-        scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)
-    ]
+    pending = [scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)]
     if not pending:
         return
     count = 0

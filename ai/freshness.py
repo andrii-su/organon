@@ -233,7 +233,7 @@ class Refresher:
             current = file_hash(path)
             text = extract_text(path, max_chars=FTS_MAX_CHARS) if current else None
             if current and text and text[:MAX_CHARS].strip():
-                index_file(path, text[:MAX_CHARS], current, db_path=self.vectors_db)
+                index_file(path, text, current, db_path=self.vectors_db)
                 update_fts(self.graph_db, path, Path(path).name, text)
                 self._vector_hashes()[path] = current
                 self.stats.refreshed += 1
@@ -293,8 +293,9 @@ def search_fresh(
     def run() -> list[dict]:
         return search(query, limit=limit, db_path=vectors_db, path_prefix=path_prefix)
 
-    return _fresh(run, [], path_prefix, graph_db, vectors_db, max_files, max_seconds,
-                  candidate_seconds)
+    return _fresh(
+        run, [], path_prefix, graph_db, vectors_db, max_files, max_seconds, candidate_seconds
+    )
 
 
 def search_by_path_fresh(
@@ -311,17 +312,31 @@ def search_by_path_fresh(
     def run() -> list[dict]:
         return search_by_path(path, limit=limit, db_path=vectors_db, path_prefix=path_prefix)
 
-    return _fresh(run, [{"path": path}], path_prefix, graph_db, vectors_db, MAX_FILES,
-                  MAX_SECONDS, CANDIDATE_SECONDS)
+    return _fresh(
+        run,
+        [{"path": path}],
+        path_prefix,
+        graph_db,
+        vectors_db,
+        MAX_FILES,
+        MAX_SECONDS,
+        CANDIDATE_SECONDS,
+    )
 
 
-def _fresh(run, seeds, path_prefix, graph_db, vectors_db, max_files, max_seconds,
-           candidate_seconds) -> dict:
+def _fresh(
+    run, seeds, path_prefix, graph_db, vectors_db, max_files, max_seconds, candidate_seconds
+) -> dict:
     refresher = None
     error = None
     try:
-        refresher = Refresher(graph_db, vectors_db, max_files=max_files,
-                              max_seconds=max_seconds, candidate_seconds=candidate_seconds)
+        refresher = Refresher(
+            graph_db,
+            vectors_db,
+            max_files=max_files,
+            max_seconds=max_seconds,
+            candidate_seconds=candidate_seconds,
+        )
         refresher.refresh_suspects(path_prefix)
         if seeds:
             refresher.refresh_candidates(seeds)
