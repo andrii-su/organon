@@ -33,6 +33,12 @@ launched from. It exposes search, entity-graph, lifecycle, impact, history,
 duplicate-detection, and context-pack tools. See the
 [main README](https://github.com/andrii-su/organon#mcp-tools) for the full tool list.
 
+Claude Code defers MCP tools behind ToolSearch, and with grep already loaded
+an agent tends not to look further. The server's `instructions` (in the
+system prompt from the first turn) say which questions organon answers
+better than grep (`prepare_edit`, `get_impact`, `find_symbol`,
+`get_file_content` with `symbol`, `search_files`) and how to load the tools.
+
 The `query-files` skill handles endpoint, functionality, model-use, and
 file-history questions. It uses `query_files` for explained file candidates and
 `query_history_events` for observed changes between dates. Run `organon index`
