@@ -2,7 +2,7 @@
 
 Running log for multi-session work. Read this and `git log` first when resuming.
 
-## Current status (read first; updated 2026-12-18)
+## Current status (read first; updated 2026-12-19)
 
 ### Rules (owner)
 
@@ -23,84 +23,62 @@ Running log for multi-session work. Read this and `git log` first when resuming.
 |---|---|---|
 | 1 | Mass delete from an empty or partial listing; WebDAV hrefs compared raw | Merged (#304) |
 | 2 | Bench: U1/U7 xfails; regressions hidden as "known" | Merged (#296) |
-| 3 | #292 elsewhere: macOS paths, budget, parallel checks, docs | Open PR #292 (fixes in, mergeable) |
+| 3 | #292 elsewhere: macOS paths, budget, parallel checks, docs | Merged (#292) |
 | 4 | #294 rebase, saved queries, CHANGELOG | Merged (#294) |
 | 5 | #287 rebase, release label after merge | Merged (#287) |
 | 6 | #285 follow-ups: http auth, curl `-q`, lock, size cap, temp dir, case clashes | Merged (#305, #306) |
-| 7 | `is_likely_test_path` too broad | Open PR #307 |
-| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | Open PR #308 (also fixes the red bench on `main`, below) |
-| 9 | Bench fairness: grep baselines had the answers | Merged (#309); follow-up in #308 |
-| A | `search_files` returns matching lines | Open PR #298 |
+| 7 | `is_likely_test_path` too broad | Merged (#307) |
+| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | Merged (#308) |
+| 9 | Bench fairness: grep baselines had the answers | Merged (#309, #308) |
+| A | `search_files` returns matching lines | Merged (#298) |
 | B | `find_symbol` | Merged (#299) |
 | C | `get_file_content symbol`, 6k default cap | Merged (#299) |
-| D | Small `explain` | Merged (#294); the ranking gap it exposed is fixed on `feat/chunked-embeddings` (below) |
+| D | Small `explain` | Merged (#294); the ranking gap it exposed: open PR #313 |
 | E | Bench updates | Merged (#296, #309) |
 | F | README: when organon, when grep | Merged (#297) |
 
 ### Merge next (lowest risk, fewest dependants first)
 
-1. #308: two additive `warnings` fields plus a bench fix; it makes the red
-   "Organon vs grep" check on `main` green again, which unblocks every PR.
-2. #307: path heuristic in one function with a unit test; nothing depends on
-   it. Needs one merge of `main` after #308 to rerun its bench check.
-3. #298 (ask A): matching lines in `search_files`, off with `paths_only`;
-   the benchmark re-run waits on it.
-4. #292: `prepare_edit` gains an `elsewhere` section; read-only git calls
-   with a time budget, no other PR depends on it.
-5. This PR (docs only).
+1. #311: test-only. It fixes the flaky `one_sync_per_state_at_a_time`,
+   which failed CI on `main` at 86dcc55: a forked curl or git child shares
+   the flock for a moment.
+2. #312: MCP `instructions` text plus a test; nothing depends on it. The
+   live re-run below shows it alone does not get agents to call organon.
+3. #314 (this docs PR): the live re-run results and `tools/live_bench.py`,
+   no product code.
+4. #313: chunked embeddings. It is the largest change: the first index after
+   upgrading re-embeds every file, and full indexing costs ~8× the CPU
+   (owner question under "Open questions").
 
-Merged since the list was made: #303 (weekly rclone S3/WebDAV CI job).
+Merged on 2026-12-19: #292, #298, #303, #307, #308, #310. Every item of
+the 9-item list and asks A–F is now merged.
 
-### Ready on local branches (pushed, no PR yet: at the cap)
+### Live re-run after A–C (2026-12-19; details in docs/agent-use-cases.md)
 
-Each opens as a PR when a slot frees, in this order.
+Claude Code headless, Sonnet 5.5, T1–T4 × 3 runs per arm, $2.04 in total:
 
-1. `feat/chunked-embeddings`: files are embedded as chunks (up to 1,500
-   chars, cut at blank lines, up to 96 per file) instead of one vector of
-   the first ~512 tokens. Root cause of the task D miss: `lib.rs` (166k
-   chars) had semantic score 0.017 for "impact risk level", because its
-   vector described only the imports at the top.
-   - Task D on a fresh local index: hybrid ranks `lib.rs` 2nd (was 10th or
-     lower) and `graph_cmds.rs` 1st, so recall is 1.00 (was 0.50). Chars are
-     3,702 with the root written as `.`, under the 4,000 limit. A warm query
-     takes ~300 ms.
-   - Chunk vectors are reused by hash. A one-line edit in `lib.rs`
-     re-embeds 1 chunk of 96, which takes 1.1 s; all 96 take 77 s on this
-     pod. Without reuse, a query-time refresh of an edited large file would
-     stall the agent.
-   - Cost: a full index of this repo took 17.5 min of CPU here, against 2.1
-     min before (8.3×). About 10× more text gets embedded, and a lower
-     per-file cap saves little (32 chunks: 1,430 vs 1,691). The owner
-     question is below.
-   - Review: an agent found 2 bugs (a large seed's own chunks filled the
-     "similar files" fetch; big files crowded out other hits), both fixed
-     with tests.
-   - Once #308 merges, remove task D's `xfail`, or the run reports XPASS.
-2. `feat/mcp-routing-instructions`: the MCP `instructions` (put in Claude
-   Code's system prompt even while the tools are deferred) map questions to
-   tools (`prepare_edit`, `get_impact`, `find_symbol`, `get_file_content`
-   with `symbol`, `search_files`) and say when grep is better. This targets
-   the live finding "agents never call organon when grep is loaded". A test
-   checks that each named tool exists and that the text stays under 1,000
-   chars.
+| Arm | recall | turns | cost $ | runs calling organon |
+|---|---|---|---|---|
+| grep only | 1.00 | 3.6 | 0.038 | 0/12 |
+| organon (main), grep available | 0.96 | 3.4 | 0.032 | 0/12 |
+| organon + #312 instructions | 1.00 | 3.2 | 0.033 | 0/12 |
+| organon forced (no Bash/Grep/Glob) | 0.92 | 3.3 | 0.067 | 12/12 |
 
-### Not started (next, one PR at a time within the cap)
+- **With grep available, agents still never call organon.** Instructions
+  alone don't change that.
+- **Forced runs:** T1 was $0.34 and 17 turns before A–C; it is now $0.073
+  and 3.7 turns. Forced is still ~1.8× grep's cost. Most of that is cache
+  writes of organon's tool schemas, which ToolSearch loads mid-session.
 
-- Relative paths in MCP answers: absolute paths cost ~1,000 characters per
-  answer in a deep checkout (found while fixing D's char count). A contract
-  change for every tool, so it needs the owner's go-ahead (Open questions).
-- Fair live-agent benchmark re-run once #298 merges (B and C are in),
-  ideally with the routing instructions in.
-- Sources: Drive and OneDrive adapters; WebDAV deltas wait for the owner's
-  answer (Open questions).
+### Next (one PR at a time within the cap)
 
-### Why `main`'s bench check is red (fixed in #308)
-
-#309 gave task D real expectations: the two files that compute risk levels.
-Hybrid search misses one of them, which is a real gap, so D is now `xfail`
-on recall. Its char limit also passed in CI (3,440) but failed in a
-worktree (4,479): organon's absolute paths made the count depend on the
-checkout path, so characters are now counted with the root written as `.`.
+- Smaller tool schemas: the 18 tools total 44.7k chars of JSON, 31k of it
+  `outputSchema`. Measure what Claude Code actually sends, then trim
+  descriptions and schemas.
+- Live tasks where grep is weak (transitive dependents, tests for a file,
+  history). T1–T4 are lookups that grep answers in 1–4 calls.
+- Relative paths in MCP answers (owner question).
+- Sources: Drive and OneDrive adapters (owner question: test accounts).
 
 ## Night of 2026-12-18: agent use cases, performance, change sources
 
