@@ -33,7 +33,7 @@ Running log for multi-session work. Read this and `git log` first when resuming.
 | A | `search_files` returns matching lines | Open PR #298 |
 | B | `find_symbol` | Merged (#299) |
 | C | `get_file_content symbol`, 6k default cap | Merged (#299) |
-| D | Small `explain` | Merged (#294); new gap found, see "Not started" |
+| D | Small `explain` | Merged (#294); the ranking gap it exposed is fixed on `feat/chunked-embeddings` (below) |
 | E | Bench updates | Merged (#296, #309) |
 | F | README: when organon, when grep | Merged (#297) |
 
@@ -51,17 +51,46 @@ Running log for multi-session work. Read this and `git log` first when resuming.
 
 Merged since the list was made: #303 (weekly rclone S3/WebDAV CI job).
 
+### Ready on local branches (pushed, no PR yet: at the cap)
+
+Each opens as a PR when a slot frees, in this order.
+
+1. `feat/chunked-embeddings`: files are embedded as chunks (up to 1,500
+   chars, cut at blank lines, up to 96 per file) instead of one vector of
+   the first ~512 tokens. Root cause of the task D miss: `lib.rs` (166k
+   chars) had semantic score 0.017 for "impact risk level", because its
+   vector described only the imports at the top.
+   - Task D on a fresh local index: hybrid ranks `lib.rs` 2nd (was 10th or
+     lower) and `graph_cmds.rs` 1st, so recall is 1.00 (was 0.50). Chars are
+     3,702 with the root written as `.`, under the 4,000 limit. A warm query
+     takes ~300 ms.
+   - Chunk vectors are reused by hash. A one-line edit in `lib.rs`
+     re-embeds 1 chunk of 96, which takes 1.1 s; all 96 take 77 s on this
+     pod. Without reuse, a query-time refresh of an edited large file would
+     stall the agent.
+   - Cost: a full index of this repo took 17.5 min of CPU here, against 2.1
+     min before (8.3×). About 10× more text gets embedded, and a lower
+     per-file cap saves little (32 chunks: 1,430 vs 1,691). The owner
+     question is below.
+   - Review: an agent found 2 bugs (a large seed's own chunks filled the
+     "similar files" fetch; big files crowded out other hits), both fixed
+     with tests.
+   - Once #308 merges, remove task D's `xfail`, or the run reports XPASS.
+2. `feat/mcp-routing-instructions`: the MCP `instructions` (put in Claude
+   Code's system prompt even while the tools are deferred) map questions to
+   tools (`prepare_edit`, `get_impact`, `find_symbol`, `get_file_content`
+   with `symbol`, `search_files`) and say when grep is better. This targets
+   the live finding "agents never call organon when grep is loaded". A test
+   checks that each named tool exists and that the text stays under 1,000
+   chars.
+
 ### Not started (next, one PR at a time within the cap)
 
-- Hybrid ranking misses large files: for "impact risk level",
-  `crates/organon-mcp/src/lib.rs` (4,000+ lines) is outside the hybrid top 10
-  while fts ranks it 7th (bench task D, `xfail` on recall in #308).
 - Relative paths in MCP answers: absolute paths cost ~1,000 characters per
-  answer in a deep checkout (found while fixing D's char count).
-- Agents skip organon because Claude Code defers MCP tools behind
-  ToolSearch; a "use organon for X" line in project CLAUDE.md or a skill,
-  then a live run.
-- Fair live-agent benchmark re-run once #298 merges (B and C are in).
+  answer in a deep checkout (found while fixing D's char count). A contract
+  change for every tool, so it needs the owner's go-ahead (Open questions).
+- Fair live-agent benchmark re-run once #298 merges (B and C are in),
+  ideally with the routing instructions in.
 - Sources: Drive and OneDrive adapters; WebDAV deltas wait for the owner's
   answer (Open questions).
 
@@ -253,6 +282,18 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   merged) PRs and of earlier merges stay until deleted by hand.
 
 ### Open questions (owner)
+
+- Chunked embeddings cost ~8× the indexing CPU (17.5 vs 2.1 min for this
+  repo on the pod; CI numbers come with the PR). Recommendation: ship it.
+  Semantic search that cannot see past a big file's first ~2,000 characters
+  misses exactly the large files agents ask about. Paseo agents use
+  full-text search, so they don't pay it. Cheaper variants if wanted:
+  don't embed lockfiles (`uv.lock` and `Cargo.lock` are 10% of the chunks),
+  or a lower per-file cap.
+- Relative paths in MCP answers (saves ~1,000 chars per answer): change
+  the contract for every tool, or add an opt-in? Recommendation: return
+  paths relative to `root` (as `prepare_edit` already does), with `root`
+  in each answer.
 
 - Merge order that avoids rework: #284 (search fix) before #290 (benchmark,
   then drop its two `xfail` lines); #288 before homelab #385 (image digest);
