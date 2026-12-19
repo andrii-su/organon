@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod bridge;
 pub mod content;
+mod lines;
 pub mod prepare;
 pub mod symbols;
 use bridge::{BridgeWorker, WorkerError, WorkerTimeouts};
@@ -121,6 +122,10 @@ pub struct SearchHit {
     /// the text index only, which is not refreshed at query time. Re-read it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changed_since_indexed: bool,
+    /// Best matching lines of the file on disk, grep style: `12:text` for a
+    /// match, `11-text` for context, `--` between blocks (`search_files`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -155,6 +160,10 @@ pub struct QueryFilesResponse {
     pub items: Vec<RouteFileCandidate>,
     pub has_more: bool,
     pub coverage_note: String,
+    /// E.g. semantic candidates that came from full-text search because the
+    /// Python layer is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -529,6 +538,9 @@ pub struct McpService {
     freshness_cache: Arc<Mutex<Option<(Instant, IndexFreshness)>>>,
     /// Long-lived Python bridge, started on the first Python call.
     bridge_worker: Arc<Mutex<Option<BridgeWorker>>>,
+    /// Whether the Python layer is there ([`python_layer_lookup`]; tests
+    /// substitute their own).
+    python_layer: fn() -> Result<()>,
 }
 
 #[derive(Clone)]
@@ -551,6 +563,10 @@ pub struct SearchFilesRequest {
     /// When true, each hit includes an explanation block with score breakdown,
     /// matched terms, and human-readable ranking reasons.
     pub explain: Option<bool>,
+    /// Paths only, without matching lines (default false).
+    pub paths_only: Option<bool>,
+    /// Context lines around each matching line (default 2, max 5).
+    pub context: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -824,6 +840,10 @@ pub struct RunSavedQueryResponse {
     /// Result items. For find: entity objects. For search: search hit objects.
     pub items: Vec<serde_json::Value>,
     pub total: usize,
+    /// E.g. a semantic search that ran as full-text search because the
+    /// Python layer is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -869,7 +889,14 @@ impl McpService {
             scope,
             freshness_cache: Arc::new(Mutex::new(None)),
             bridge_worker: Arc::new(Mutex::new(None)),
+            python_layer: python_layer_lookup,
         }
+    }
+
+    /// The mode a search in `mode` runs in here, and the warning to return
+    /// when vector or hybrid falls back to full-text search.
+    pub fn search_mode(&self, mode: SearchMode) -> (SearchMode, Option<String>) {
+        runnable_search_mode(mode, self.python_layer)
     }
 
     pub fn from_config(config: OrgConfig) -> Self {
@@ -901,6 +928,7 @@ impl McpService {
                 items: response.items,
                 has_more: response.has_more,
                 coverage_note: response.coverage_note,
+                warnings: Vec::new(),
             });
         }
         let prefix = self.effective_prefix(path_prefix)?;
@@ -941,7 +969,9 @@ impl McpService {
                 }
             }
         }
+        let mut warnings = Vec::new();
         if include_semantic {
+            warnings.extend(self.search_mode(SearchMode::Vector).1);
             let filter = build_find_filter(None, None, None, None, MAX_MCP_RESULTS)?;
             for hit in self.search_files(
                 query,
@@ -967,6 +997,7 @@ impl McpService {
             items: candidates.into_iter().skip(offset).take(limit).collect(),
             has_more,
             coverage_note: "Direct percentages are literal query-token coverage in indexed text or path, not relevance probability. Connected and semantic candidates have no percentage. Unindexed, ignored, sensitive, or truncated content may be absent; semantic candidates are capped at 100.".to_string(),
+            warnings,
         })
     }
 
@@ -1424,6 +1455,7 @@ impl McpService {
                     kind: "find".to_string(),
                     items,
                     total,
+                    warnings: Vec::new(),
                 })
             }
             "search" => {
@@ -1457,6 +1489,7 @@ impl McpService {
                     kind: "search".to_string(),
                     items,
                     total,
+                    warnings: self.search_mode(mode).1.into_iter().collect(),
                 })
             }
             other => bail!("unknown query kind '{other}'"),
@@ -1522,6 +1555,7 @@ impl McpService {
                 source: "vector".to_string(),
                 explanation: None,
                 changed_since_indexed: changed,
+                lines: Vec::new(),
             });
         }
         Ok((hits, parsed.refresh))
@@ -1606,7 +1640,7 @@ impl McpService {
         };
         // Every caller (tools, saved queries, `query_files` semantic
         // candidates) gets the full-text fallback; the tools also report it.
-        let (mode, _) = runnable_search_mode(mode, python_layer_lookup);
+        let (mode, _) = self.search_mode(mode);
 
         if matches!(mode, SearchMode::Vector | SearchMode::Hybrid) {
             let (results, stats) =
@@ -1704,6 +1738,11 @@ impl McpService {
             let graph = self.open_graph()?;
             rows = apply_metadata_filter(rows, &graph, metadata_filter)?;
         }
+        // The backends match the prefix as a string, so `/repo` also matches
+        // `/repo-secrets/...`; keep hits inside the scope directory only.
+        if let Some(prefix) = path_prefix.as_deref() {
+            rows.retain(|(path, _)| path_within_prefix(path, prefix));
+        }
         rows.truncate(limit);
 
         Ok((
@@ -1723,6 +1762,7 @@ impl McpService {
                     SearchHit {
                         score: entry.combined_score,
                         changed_since_indexed: changed.contains(&path),
+                        lines: Vec::new(),
                         path,
                         source,
                         explanation,
@@ -1782,6 +1822,7 @@ impl McpService {
                         source: "seed".to_string(),
                         explanation: None,
                         changed_since_indexed: false,
+                        lines: Vec::new(),
                     },
                 );
             }
@@ -2262,10 +2303,20 @@ const NO_PYTHON_FTS_WARNING: &str = "semantic search needs the Organon Python la
 /// wrong, the search reports that misconfiguration instead of silently
 /// falling back to full-text search.
 fn python_layer_lookup() -> Result<()> {
-    if std::env::var_os("ORGANON_PYTHON_PROJECT").is_some_and(|v| !v.is_empty()) {
+    python_layer_from(
+        std::env::var_os("ORGANON_PYTHON_PROJECT"),
+        python::trusted_python_project_root,
+    )
+}
+
+fn python_layer_from<T>(
+    explicit: Option<std::ffi::OsString>,
+    find: impl FnOnce() -> Result<T>,
+) -> Result<()> {
+    if explicit.is_some_and(|v| !v.is_empty()) {
         return Ok(());
     }
-    python::trusted_python_project_root().map(|_| ())
+    find().map(|_| ())
 }
 
 /// The search mode to run: vector and hybrid need the Python layer, so when
@@ -2395,7 +2446,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Find files for an endpoint, functionality, or model. Returns paged direct, connected, and optional semantic candidates with reasons; percentages measure literal query-token coverage only, never relevance probability."
+        description = "Find files for an endpoint, functionality, or model. Returns paged direct, connected, and optional semantic candidates with reasons; percentages measure literal query-token coverage only, never relevance probability. Without the Python layer, semantic candidates come from full-text search (see `warnings`)."
     )]
     async fn query_files(
         &self,
@@ -2446,15 +2497,18 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Search files by semantic meaning. Returns structured results. Pass explain=true for a short per-hit score breakdown (off by default). Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
+        description = "Search files (mode fts for exact words and identifiers, vector or hybrid for meaning). Hits whose file contains query words carry their best matching lines with line numbers and 2 lines of context, like `grep -n -C2` (`paths_only` to skip, `context` to change). Pass explain=true for a short per-hit score breakdown (off by default). Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
     )]
     async fn search_files(
         &self,
         Parameters(req): Parameters<SearchFilesRequest>,
     ) -> Result<Json<SearchFilesResponse>, String> {
-        let (mode, fallback) =
-            runnable_search_mode(req.mode.unwrap_or(SearchMode::Vector), python_layer_lookup);
+        let (mode, fallback) = self
+            .service
+            .search_mode(req.mode.unwrap_or(SearchMode::Vector));
         let explain = req.explain.unwrap_or(false);
+        let line_terms = (!req.paths_only.unwrap_or(false)).then(|| lines::query_terms(&req.query));
+        let context = req.context.unwrap_or(lines::DEFAULT_CONTEXT);
         let metadata_filter = build_find_filter(
             req.state,
             req.extension,
@@ -2474,12 +2528,21 @@ impl OrganonMcpServer {
             )
             .map(|(mut items, refresh)| {
                 items.iter_mut().for_each(compact_hit);
+                let left_out = line_terms
+                    .as_ref()
+                    .map_or(0, |terms| attach_matching_lines(&mut items, terms, context));
+                let budget_note = (left_out > 0).then(|| {
+                    format!(
+                        "matching lines left out for {left_out} lower-ranked hit(s) to keep the answer short; narrow with path_prefix or read them with get_file_content"
+                    )
+                });
                 Json(SearchFilesResponse {
                     items,
                     index: self.service.index_freshness(),
                     warnings: fallback
                         .into_iter()
                         .chain(refresh_warning(refresh))
+                        .chain(budget_note)
                         .collect(),
                 })
             })
@@ -2496,8 +2559,9 @@ impl OrganonMcpServer {
         let limit = req.limit.unwrap_or(10);
         let metadata_filter = build_find_filter(req.state, req.extension, None, None, limit)
             .map_err(|e| e.to_string())?;
-        let (mode, fallback) =
-            runnable_search_mode(req.mode.unwrap_or(SearchMode::Hybrid), python_layer_lookup);
+        let (mode, fallback) = self
+            .service
+            .search_mode(req.mode.unwrap_or(SearchMode::Hybrid));
         self.service
             .build_context(BuildContextParams {
                 query: req.query.as_deref(),
@@ -2615,7 +2679,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Call before editing a file. One compact answer: index status and lifecycle, impact (risk, direct/total dependents, top dependents), files it uses, likely tests with reasons, and the last commits (author, date, subject). Paths are relative to `root`; `path` may be relative too. Read `warnings` before trusting impact."
+        description = "Call before editing a file. One compact answer: index status and lifecycle, impact (risk, direct/total dependents, top dependents), files it uses, likely tests with reasons, the last commits (author, date, subject), and `elsewhere`: other worktrees or unmerged branches changing the same file (likely merge conflict). Paths are relative to `root`; `path` may be relative too. Read `warnings` before trusting impact."
     )]
     async fn prepare_edit(
         &self,
@@ -2692,7 +2756,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Run a saved named query and return its results (find or search depending on how it was saved)."
+        description = "Run a saved named query and return its results (find or search depending on how it was saved). Without the Python layer, a vector or hybrid search runs as full-text search (see `warnings`)."
     )]
     async fn run_saved_query(
         &self,
@@ -2936,6 +3000,42 @@ fn build_explanation(
         text_preview: entry.text_preview.clone(),
         reasons,
     }
+}
+
+/// Give hits, best first, their matching lines from the file on disk, until
+/// [`lines::MAX_TOTAL_CHARS`] are used; returns how many hits were left as
+/// paths only for the budget (unread hits after it ran out count too). The first hit with matches always
+/// gets its lines, so it alone may exceed the budget (at most
+/// [`lines::MAX_MATCHES`] blocks of `2 * context + 1` clipped lines).
+/// Sensitive files get none: the index never holds their text, and neither
+/// do answers.
+fn attach_matching_lines(hits: &mut [SearchHit], terms: &[String], context: usize) -> usize {
+    let total = hits.len();
+    let mut used = 0;
+    let mut left_out = 0;
+    for (i, hit) in hits.iter_mut().enumerate() {
+        if used >= lines::MAX_TOTAL_CHARS {
+            // Budget spent: do not read the remaining files at all.
+            return left_out + (total - i);
+        }
+        let path = Path::new(&hit.path);
+        if organon_core::sensitive::is_sensitive(path) {
+            continue;
+        }
+        let found = lines::file_matching_lines(path, terms, context);
+        if found.is_empty() {
+            continue;
+        }
+        let size: usize = found.iter().map(|l| l.chars().count() + 3).sum();
+        if used > 0 && used + size > lines::MAX_TOTAL_CHARS {
+            // Too big for what is left; a smaller later hit may still fit.
+            left_out += 1;
+            continue;
+        }
+        used += size;
+        hit.lines = found;
+    }
+    left_out
 }
 
 /// Shorten a hit for an agent: scores to 3 decimals (17-digit floats are
@@ -3846,6 +3946,35 @@ mod tests {
     }
 
     #[test]
+    fn search_files_keeps_hits_inside_the_scope_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("scope")).unwrap();
+        std::fs::create_dir(root.join("scope-x")).unwrap();
+        let scope = root.join("scope");
+        let (svc, graph, _db) = temp_scoped_service(scope.to_str().unwrap());
+        let paths = real_fts_files(&graph, &root, &["scope/in.py", "scope-x/out.py"]);
+
+        let hits = svc
+            .search_files(
+                "zebra",
+                5,
+                None,
+                SearchMode::Fts,
+                &FindFilter::default(),
+                false,
+            )
+            .unwrap();
+
+        let found: Vec<_> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(
+            found,
+            [paths[0].as_str()],
+            "a sibling with the scope as name prefix"
+        );
+    }
+
+    #[test]
     fn search_files_drops_deleted_fts_hit() {
         let (svc, graph, _db) = temp_service();
         let dir = tempfile::tempdir().unwrap();
@@ -4014,6 +4143,95 @@ mod tests {
         assert!(hits[0].score > hits[1].score, "{hits:?}");
     }
 
+    fn no_python() -> Result<()> {
+        bail!("no Python layer")
+    }
+
+    #[test]
+    fn saved_and_file_queries_report_the_full_text_fallback() {
+        let (mut svc, graph, _file) = temp_service();
+        svc.python_layer = no_python;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("graph.rs").to_string_lossy().into_owned();
+        std::fs::write(&path, "entity graph sqlite search").unwrap();
+        graph.upsert(&Entity::from_path(&path).unwrap()).unwrap();
+        graph
+            .update_fts(&path, "graph.rs", "entity graph sqlite search")
+            .unwrap();
+
+        let vector = serde_json::json!({"kind": "search", "query": "graph sqlite"});
+        let out = svc.run_query_spec(&vector).unwrap();
+        assert_eq!(out.total, 1, "it ran as full-text search");
+        assert_eq!(out.warnings, [NO_PYTHON_FTS_WARNING]);
+        let fts = serde_json::json!({"kind": "search", "query": "graph sqlite", "mode": "fts"});
+        assert!(svc.run_query_spec(&fts).unwrap().warnings.is_empty());
+
+        let files = svc
+            .query_files("graph", FileQueryKind::Functionality, None, 10, 0, true)
+            .unwrap();
+        assert_eq!(files.warnings, [NO_PYTHON_FTS_WARNING]);
+        let files = svc
+            .query_files("graph", FileQueryKind::Functionality, None, 10, 0, false)
+            .unwrap();
+        assert!(
+            files.warnings.is_empty(),
+            "no semantic candidates asked for"
+        );
+    }
+
+    #[test]
+    fn an_explicit_python_project_counts_as_present() {
+        let missing = || -> Result<()> { bail!("not found") };
+        // Set but wrong: the search runs and reports the misconfiguration,
+        // instead of silently falling back to full-text search.
+        assert!(python_layer_from(Some("/nonexistent".into()), missing).is_ok());
+        assert!(python_layer_from(Some("".into()), missing).is_err());
+        assert!(python_layer_from(None, missing).is_err());
+        assert!(python_layer_from(None, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn hits_get_matching_lines_except_sensitive_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("sensitive.rs");
+        let secret = dir.path().join(".env");
+        std::fs::write(&code, "const PATTERNS: &[&str] = &[\n    \"*.pem\",\n];\n").unwrap();
+        std::fs::write(&secret, "PEM_KEY=hunter2\n").unwrap();
+        let hit = |path: &Path| SearchHit {
+            path: path.to_string_lossy().into_owned(),
+            score: 1.0,
+            source: "fts".into(),
+            explanation: None,
+            changed_since_indexed: false,
+            lines: Vec::new(),
+        };
+        let mut hits = vec![hit(&code), hit(&secret)];
+        assert_eq!(
+            attach_matching_lines(&mut hits, &lines::query_terms("pem"), 1),
+            0
+        );
+        assert_eq!(
+            hits[0].lines,
+            ["1-const PATTERNS: &[&str] = &[", "2:    \"*.pem\",", "3-];"]
+        );
+        assert!(hits[1].lines.is_empty(), "no text of sensitive files");
+        let json = serde_json::to_value(&hits[1]).unwrap();
+        assert!(json.get("lines").is_none(), "empty lines are left out");
+
+        // Over the total budget, lower-ranked hits keep only their path.
+        let big = dir.path().join("big.rs");
+        std::fs::write(&big, format!("pem {}\n", "x".repeat(190)).repeat(3)).unwrap();
+        let mut many: Vec<_> = (0..30).map(|_| hit(&big)).collect();
+        let left_out = attach_matching_lines(&mut many, &lines::query_terms("pem"), 0);
+        let kept = many.iter().filter(|h| !h.lines.is_empty()).count();
+        assert!(kept > 0 && left_out > 0 && kept + left_out == 30);
+        assert!(
+            many[..kept].iter().all(|h| !h.lines.is_empty()),
+            "best first"
+        );
+    }
+
     #[test]
     fn compact_hit_rounds_scores_and_drops_the_preview() {
         let mut hit = SearchHit {
@@ -4026,6 +4244,7 @@ mod tests {
                 ..Default::default()
             }),
             changed_since_indexed: false,
+            lines: Vec::new(),
         };
         compact_hit(&mut hit);
         assert_eq!(hit.score, 0.387);

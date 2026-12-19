@@ -2,6 +2,106 @@
 
 Running log for multi-session work. Read this and `git log` first when resuming.
 
+## Current status (read first; updated 2026-12-18)
+
+### Rules (owner)
+
+- At most 5 of my open PRs in this repo at a time (Dependabot's don't count).
+  At the cap: open no new PRs. Keep the open ones mergeable (merge fresh
+  `origin/main` in, resolve conflicts, fix red CI, address review findings;
+  force pushes are blocked, so no rebases) and keep "Merge next" below
+  current. New work stays on local branches until a slot frees.
+- A PR steward merges safe green PRs hourly, so `main` keeps moving. Refresh
+  a PR only when it has a real conflict or is next to merge, not to keep up.
+- Goal: organon should beat plain grep for agents. When A–C are merged,
+  re-run the fair benchmark (organon vs grep, same facts, same agent model)
+  and report correctness, tokens, turns and cost.
+
+### Status: owner's 9-item review list and live-agent asks A–F
+
+| Item | What | State |
+|---|---|---|
+| 1 | Mass delete from an empty or partial listing; WebDAV hrefs compared raw | Merged (#304) |
+| 2 | Bench: U1/U7 xfails; regressions hidden as "known" | Merged (#296) |
+| 3 | #292 elsewhere: macOS paths, budget, parallel checks, docs | Open PR #292 (fixes in, mergeable) |
+| 4 | #294 rebase, saved queries, CHANGELOG | Merged (#294) |
+| 5 | #287 rebase, release label after merge | Merged (#287) |
+| 6 | #285 follow-ups: http auth, curl `-q`, lock, size cap, temp dir, case clashes | Merged (#305, #306) |
+| 7 | `is_likely_test_path` too broad | Open PR #307 |
+| 8 | Silent FTS fallback in `run_saved_query` / `query_files` | Open PR #308 (also fixes the red bench on `main`, below) |
+| 9 | Bench fairness: grep baselines had the answers | Merged (#309); follow-up in #308 |
+| A | `search_files` returns matching lines | Open PR #298 |
+| B | `find_symbol` | Merged (#299) |
+| C | `get_file_content symbol`, 6k default cap | Merged (#299) |
+| D | Small `explain` | Merged (#294); the ranking gap it exposed is fixed on `feat/chunked-embeddings` (below) |
+| E | Bench updates | Merged (#296, #309) |
+| F | README: when organon, when grep | Merged (#297) |
+
+### Merge next (lowest risk, fewest dependants first)
+
+1. #308: two additive `warnings` fields plus a bench fix; it makes the red
+   "Organon vs grep" check on `main` green again, which unblocks every PR.
+2. #307: path heuristic in one function with a unit test; nothing depends on
+   it. Needs one merge of `main` after #308 to rerun its bench check.
+3. #298 (ask A): matching lines in `search_files`, off with `paths_only`;
+   the benchmark re-run waits on it.
+4. #292: `prepare_edit` gains an `elsewhere` section; read-only git calls
+   with a time budget, no other PR depends on it.
+5. This PR (docs only).
+
+Merged since the list was made: #303 (weekly rclone S3/WebDAV CI job).
+
+### Ready on local branches (pushed, no PR yet: at the cap)
+
+Each opens as a PR when a slot frees, in this order.
+
+1. `feat/chunked-embeddings`: files are embedded as chunks (up to 1,500
+   chars, cut at blank lines, up to 96 per file) instead of one vector of
+   the first ~512 tokens. Root cause of the task D miss: `lib.rs` (166k
+   chars) had semantic score 0.017 for "impact risk level", because its
+   vector described only the imports at the top.
+   - Task D on a fresh local index: hybrid ranks `lib.rs` 2nd (was 10th or
+     lower) and `graph_cmds.rs` 1st, so recall is 1.00 (was 0.50). Chars are
+     3,702 with the root written as `.`, under the 4,000 limit. A warm query
+     takes ~300 ms.
+   - Chunk vectors are reused by hash. A one-line edit in `lib.rs`
+     re-embeds 1 chunk of 96, which takes 1.1 s; all 96 take 77 s on this
+     pod. Without reuse, a query-time refresh of an edited large file would
+     stall the agent.
+   - Cost: a full index of this repo took 17.5 min of CPU here, against 2.1
+     min before (8.3×). About 10× more text gets embedded, and a lower
+     per-file cap saves little (32 chunks: 1,430 vs 1,691). The owner
+     question is below.
+   - Review: an agent found 2 bugs (a large seed's own chunks filled the
+     "similar files" fetch; big files crowded out other hits), both fixed
+     with tests.
+   - Once #308 merges, remove task D's `xfail`, or the run reports XPASS.
+2. `feat/mcp-routing-instructions`: the MCP `instructions` (put in Claude
+   Code's system prompt even while the tools are deferred) map questions to
+   tools (`prepare_edit`, `get_impact`, `find_symbol`, `get_file_content`
+   with `symbol`, `search_files`) and say when grep is better. This targets
+   the live finding "agents never call organon when grep is loaded". A test
+   checks that each named tool exists and that the text stays under 1,000
+   chars.
+
+### Not started (next, one PR at a time within the cap)
+
+- Relative paths in MCP answers: absolute paths cost ~1,000 characters per
+  answer in a deep checkout (found while fixing D's char count). A contract
+  change for every tool, so it needs the owner's go-ahead (Open questions).
+- Fair live-agent benchmark re-run once #298 merges (B and C are in),
+  ideally with the routing instructions in.
+- Sources: Drive and OneDrive adapters; WebDAV deltas wait for the owner's
+  answer (Open questions).
+
+### Why `main`'s bench check is red (fixed in #308)
+
+#309 gave task D real expectations: the two files that compute risk levels.
+Hybrid search misses one of them, which is a real gap, so D is now `xfail`
+on recall. Its char limit also passed in CI (3,440) but failed in a
+worktree (4,479): organon's absolute paths made the count depend on the
+checkout path, so characters are now counted with the root written as `.`.
+
 ## Night of 2026-12-18: agent use cases, performance, change sources
 
 Goal: make Organon a better semantic filesystem layer for agents. Use cases and
@@ -183,18 +283,21 @@ that depends on an unmerged PR waits for it or joins it in one PR.
 
 ### Open questions (owner)
 
-- Merge order that avoids rework: #284 (search fix) before #290 (benchmark,
-  then drop its two `xfail` lines); #288 before homelab #385 (image digest);
-  #291 and #292 together; #285 unblocks item 7.
-
-- After #284 merges, the agent benchmark (#290) reports XPASS on two
-  organon tasks and fails until their `xfail` lines are removed; whichever
-  of the two merges second, I will update it (or do it in a follow-up PR).
-
-- Run the rclone S3/WebDAV checks in CI (item 5)? It downloads the rclone
-  binary at run time, which Plumber may flag like `dtolnay/rust-toolchain`.
-  Recommendation: yes, pinned version plus a SHA-256 check, in a separate
-  weekly workflow, not on every PR.
+- Chunked embeddings cost ~8× the indexing CPU (17.5 vs 2.1 min for this
+  repo on the pod; CI numbers come with the PR). Recommendation: ship it.
+  Semantic search that cannot see past a big file's first ~2,000 characters
+  misses exactly the large files agents ask about. Paseo agents use
+  full-text search, so they don't pay it. Cheaper variants if wanted:
+  don't embed lockfiles (`uv.lock` and `Cargo.lock` are 10% of the chunks),
+  or a lower per-file cap.
+- Relative paths in MCP answers (saves ~1,000 chars per answer): change
+  the contract for every tool, or add an opt-in? Recommendation: an
+  opt-in `relative_paths` per session first (paths relative to `root`, as
+  `prepare_edit` already returns), the default later.
+- Drive and OneDrive adapters: not started. They need OAuth test
+  accounts to check against the real APIs (no local server like rclone
+  covers them). Can you provide test credentials, or should I build them
+  against recorded responses only?
 
 - `[search].default_mode` is `vector`. Agents mostly search for identifiers,
   where FTS is exact and fast (9 ms vs ~100 ms warm hybrid). Recommendation:
@@ -208,9 +311,6 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   characters with no hint. Recommendation: `#[serde(deny_unknown_fields)]`
   on the request structs, so the error lists the valid fields and the agent
   can retry. It changes behaviour for every tool, so I left it for you.
-- `prepare_edit` paths are relative to the session scope. Should all tools
-  return scope-relative paths (fewer tokens) behind an opt-in flag first?
-  Recommendation: yes, opt-in `relative_paths` per session, default later.
 
 ### Environment notes (this pod)
 

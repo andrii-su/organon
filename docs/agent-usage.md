@@ -81,7 +81,7 @@ Add this to your Claude Desktop `mcpServers` config:
 
 | Tool | What it does |
 |---|---|
-| `search_files` | Semantic + keyword search over indexed files |
+| `search_files` | Semantic + keyword search over indexed files; hits carry matching lines with line numbers and 2 lines of context |
 | `get_entity` | Retrieve a single entity (function, class, module, etc.) |
 | `get_graph` | Return graph edges for a file or entity |
 | `find_symbol` | Definitions of one identifier (`name`, optional `kind`, `path_prefix`, `limit`): path, line and body (up to 120 lines or 6,000 chars), test code last. Rust, Python, JS/TS, Go and Kotlin; elsewhere only keyword definitions such as `class` |
@@ -90,7 +90,7 @@ Add this to your Claude Desktop `mcpServers` config:
 | `find_duplicates` | Identify exact duplicate groups |
 | `get_history` | File and entity events, text before/after regions when available, and gaps detected after downtime; in a source mirror, `source` and each event's `source_revision` / `source_author` |
 | `get_impact` | Reverse-dependency impact for a file |
-| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits, and for a mirrored file its `source` (revision, author) with a warning; paths relative to the scope |
+| `prepare_edit` | Before editing one file: status, lifecycle, impact summary, files it uses, likely tests, last commits, other worktrees and unmerged branches changing the same file (`elsewhere`), and for a mirrored file its `source` (revision, author) with a warning; paths relative to the scope |
 | `list_saved_queries` | List persisted named queries |
 | `run_saved_query` | Execute a named query |
 | `list_by_lifecycle` | Filter entities by lifecycle state (active, stale, archived) |
@@ -102,7 +102,10 @@ Add this to your Claude Desktop `mcpServers` config:
 2. Run `organon index` to build vector embeddings.
 3. Connect Claude Desktop or Cursor using the MCP config above.
 4. The agent then works through the MCP tools:
-   - `search_files` to find relevant code.
+   - `search_files` to find relevant code. Use `mode: "fts"` for identifiers
+     and exact words. Each hit lists its best matching lines (`180:fn x`,
+     context as `179-...`), so open a file only when you need more than
+     those lines; pass `paths_only: true` when you only want file names.
    - `get_entity` and `get_graph` to understand entry points and dependencies.
    - `find_symbol` when you know the name of a function or class: its
      definition in one call, instead of a search and a whole-file read.
@@ -110,7 +113,9 @@ Add this to your Claude Desktop `mcpServers` config:
      function or class.
    - `prepare_edit` before editing a file: one short answer with impact,
      related tests and recent commits. Use `get_impact` for the full list of
-     dependents.
+     dependents. If `elsewhere` is not empty, another worktree or unmerged
+     branch changes the same file: expect a merge conflict, and coordinate,
+     pick another file, or rebase after it merges.
    - `get_impact` before editing to understand blast radius. If `warnings` is
      non-empty or `index.status` is `stale`, dependents may be missing: confirm
      with a text search before a rename or refactor. It returns 50 entries per
