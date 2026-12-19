@@ -254,7 +254,7 @@ A session is scoped to the current directory by default; pass a path, `--scope <
 | `get_entity` | Full metadata and lifecycle state for a path |
 | `get_graph` | Import/reference graph rooted at a file |
 | `get_impact` | Reverse dependencies — what breaks if this file changes |
-| `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits |
+| `prepare_edit` | One call before an edit: impact summary, files used, likely tests, last commits, other worktrees and branches changing the same file |
 | `get_history` | Lifecycle and content-change history for a file |
 | `query_history_events` | File events, newest first, between UTC dates or since a time; cursor-paged |
 | `find_symbol` | Where a function, class, struct or type is defined: `file:line` and its body, test code last |
@@ -417,6 +417,13 @@ reads active history unless `include_archive=true`; archived entries carry
 `archived: true`. `[history].warn_at_mb` defaults to 100 and warns separately
 for active and archived payload estimates. `organon stats` shows both sizes.
 Archiving is a logical separation and does not shrink the database file.
+
+`prepare_edit` also lists other git worktrees with uncommitted changes to the
+file and local or fetched branches with commits to it that are not in `HEAD`
+(`elsewhere`), so agents working side by side see a likely merge conflict
+before they edit. Commits older than `[agents].elsewhere_window_days`
+(default 14) are ignored; 0 turns the check off. No network calls: remote
+branches are as fresh as the last `git fetch`.
 
 On start, the watcher reconciles the index with the disk: files added, changed
 (size or mtime) or deleted while it was not running are updated, moves keep

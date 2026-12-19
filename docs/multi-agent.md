@@ -65,10 +65,11 @@ and say "different parts of the file" when they do not overlap.
 
 ## Limits
 
-- Time: one `git worktree list`, one `status` per other worktree (~10 ms
-  each), one `git log` over all refs (~160 ms with 86 refs here). The
-  section has a budget (300 ms); when it runs out the answer says so in
-  `warnings` instead of being incomplete silently.
+- Time: one `git worktree list`, one `git log` over all refs (~160 ms with
+  86 refs here), then one `status` per other worktree (~10 ms each, up to 8
+  at once). The status checks have a budget (300 ms) that starts after the
+  repository-wide calls; worktrees not checked in time are counted in
+  `warnings` instead of being left out silently.
 - Noise: stale branches (merged by squash, abandoned) keep their commits
   forever. The `--since` window (default 14 days) and `--no-merges` drop
   most of them; the window is configurable:

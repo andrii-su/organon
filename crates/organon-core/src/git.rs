@@ -101,7 +101,7 @@ pub fn recent_commits(path: &Path, limit: usize) -> Vec<CommitInfo> {
     }
 }
 
-fn parse_commits(stdout: &str) -> Vec<CommitInfo> {
+pub(crate) fn parse_commits(stdout: &str) -> Vec<CommitInfo> {
     stdout
         .lines()
         .filter_map(|line| {
