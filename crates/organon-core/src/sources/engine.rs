@@ -1107,7 +1107,21 @@ mod tests {
         );
         let Fx { dir, engine, .. } = fx;
         drop(engine);
-        assert!(SyncEngine::open(&dir.path().join("mirror"), &dir.path().join("state.db")).is_ok());
+        // A test in another thread that spawns a process (curl, git) can fork
+        // while the lock file is open: the child shares the flock until it
+        // execs, so the lock can outlive the drop for a moment.
+        let reopen = || SyncEngine::open(&dir.path().join("mirror"), &dir.path().join("state.db"));
+        let mut last = reopen();
+        for _ in 0..100 {
+            if last.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            last = reopen();
+        }
+        if let Err(e) = last {
+            panic!("the lock is released after the engine is dropped: {e:#}");
+        }
     }
 
     #[test]
