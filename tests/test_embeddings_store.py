@@ -1,6 +1,5 @@
 """Unit tests for LanceDB predicate construction and model initialization."""
 
-import itertools
 import sys
 import threading
 import time
@@ -22,6 +21,9 @@ class FakeQuery:
 
     def limit(self, count):
         self.table.limit_count = count
+        return self
+
+    def select(self, _columns):
         return self
 
     def to_list(self):
@@ -73,7 +75,8 @@ def test_index_file_builds_escaped_predicates(monkeypatch):
         (
             f"{store._where_equals('path', path)} AND "
             f"{store._where_equals('content_hash', content_hash)}"
-        )
+        ),
+        store._where_equals("path", path),
     ]
     assert table.deletes == [store._where_equals("path", path)]
     assert table.added[0]["path"] == path
@@ -250,19 +253,28 @@ def _truncating_embedder(texts):
     return [NEAR if "needle" in text[:2000] else FAR for text in texts]
 
 
-def test_chunks_cover_the_text_in_whole_lines_with_overlap():
-    text = "".join(f"line {i:05d}\n" for i in range(2_000))
+def _functions(count: int, body: str = "    x = 1\n") -> str:
+    return "".join(f"def f{i}():\n{body * 8}\n" for i in range(count))
+
+
+def test_chunks_cover_the_text_and_end_after_blank_lines():
+    text = _functions(200)
 
     chunks = store.chunk_text(text)
 
     assert len(chunks) > 1
-    assert all(len(chunk) <= store.CHUNK_CHARS for chunk in chunks)
-    assert all(chunk.endswith("\n") for chunk in chunks)
-    assert all(chunk.startswith("line ") for chunk in chunks)
-    for before, after in itertools.pairwise(chunks):
-        assert before[-store.CHUNK_OVERLAP :].strip()[-10:] in after
-    joined_lines = {line for chunk in chunks for line in chunk.splitlines()}
-    assert joined_lines == set(text.splitlines())
+    assert "".join(chunks) == text
+    assert all(store.CHUNK_MIN_CHARS <= len(chunk) <= store.CHUNK_CHARS for chunk in chunks[:-1])
+    assert all(chunk.endswith("\n\n") for chunk in chunks[:-1])
+
+
+def test_an_edit_changes_only_the_chunks_around_it():
+    before = _functions(200)
+    after = before.replace("def f100():\n", "def f100():\n    added = 2\n")
+
+    old, new = store.chunk_text(before), store.chunk_text(after)
+
+    assert len(set(new) - set(old)) == 1
 
 
 def test_chunks_cut_a_long_line_and_stop_at_the_cap():
@@ -274,15 +286,39 @@ def test_chunks_cut_a_long_line_and_stop_at_the_cap():
 
 def test_chunks_leave_out_whitespace_and_keep_short_text_whole():
     assert store.chunk_text("short file\n") == ["short file\n"]
-    assert store.chunk_text("x\n" + " " * 5_000 + "\ny\n")[0].startswith("x\n")
-    assert all(chunk.strip() for chunk in store.chunk_text("a" + " " * 5_000 + "b"))
+    assert store.chunk_text("") == []
+    assert all(chunk.strip() for chunk in store.chunk_text("a\n" + " \n" * 3_000 + "b\n"))
+
+
+def test_reindexing_an_edited_file_embeds_only_its_changed_chunks(monkeypatch, tmp_path):
+    vec = str(tmp_path / "vec")
+    embedded: list[str] = []
+
+    def embed(texts):
+        embedded.extend(texts)
+        return [NEAR for _ in texts]
+
+    monkeypatch.setattr(store, "embed_texts", embed)
+    before = _functions(200)
+    store.index_files([("/repo/big.py", before, "v1")], db_path=vec)
+    first = len(embedded)
+    embedded.clear()
+
+    after = before.replace("def f100():\n", "def f100():\n    added = 2\n")
+    store.index_files([("/repo/big.py", after, "v2")], db_path=vec)
+
+    assert first == len(store.chunk_text(before)) > 10
+    assert len(embedded) == 1 and "added = 2" in embedded[0]
+    rows = store._get_table(vec).search().limit(1_000).to_list()
+    assert {row["content_hash"] for row in rows} == {"v2"}
+    assert len(rows) == len(store.chunk_text(after))
 
 
 def test_index_files_writes_one_row_per_chunk(monkeypatch):
     table = FakeTable()
     monkeypatch.setattr(store, "_get_table", lambda _db_path: table)
     monkeypatch.setattr(store, "embed_texts", lambda texts: [NEAR for _ in texts])
-    text = "".join(f"fn f{i}() {{}}\n" for i in range(1_000))
+    text = _functions(100)
 
     written = store.index_files([("/repo/big.rs", text, "h")], db_path="unused")
 

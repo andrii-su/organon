@@ -1,5 +1,6 @@
 """Local vector store using fastembed + lancedb."""
 
+import hashlib
 import logging
 import math
 import os
@@ -28,14 +29,18 @@ EMBED_DIM = 384
 # Texts per ONNX call when embedding a batch of files.
 EMBED_BATCH = 16
 
-# A file is embedded as overlapping chunks, so a topic deep inside a large
-# file is found: the model reads only the first 512 tokens of each text, and
-# one vector per file described its head only. A chunk is about 400 tokens of
-# code; the overlap keeps a definition that crosses a chunk border whole in
-# one of the two chunks. Search ranks a file by its best chunk.
+# A file is embedded as chunks, so a topic deep inside a large file is found:
+# the model reads only the first 512 tokens of each text, and one vector per
+# file described its head only. A file ranks as its best chunk.
+#
+# Chunks end after a blank line once they hold CHUNK_MIN_CHARS (a hard cut at
+# CHUNK_CHARS, about 400 tokens of code, otherwise). The cut points depend on
+# the text, not on offsets, so an edit changes only the chunks around it, and
+# re-indexing an edited file embeds just those (vectors are reused by chunk
+# hash). That keeps the query-time refresh of a large file cheap.
+CHUNK_MIN_CHARS = 600
 CHUNK_CHARS = 1_500
-CHUNK_OVERLAP = 200
-# Chunks embedded per file (about 125,000 characters); the rest of a larger
+# Chunks embedded per file (roughly 100,000 characters); the rest of a larger
 # file is still found by full-text search.
 MAX_CHUNKS = 96
 # Nearest rows fetched per wanted file: several chunks of one file can be
@@ -105,6 +110,7 @@ def _get_table(db_path: str | None = None):
                 pa.field("text_preview", pa.utf8()),
                 pa.field("vector", pa.list_(pa.float32(), EMBED_DIM)),
                 pa.field("indexed_at", pa.int64()),
+                pa.field("chunk_hash", pa.utf8()),
             ]
         )
         # exist_ok: a search refresh and the indexer may create it at once.
@@ -123,30 +129,45 @@ def _get_table(db_path: str | None = None):
 
 
 def chunk_text(text: str) -> list[str]:
-    """Split ``text`` into overlapping chunks to embed, at most ``MAX_CHUNKS``.
+    """Split ``text`` into chunks to embed, at most ``MAX_CHUNKS``.
 
-    Chunks end after a newline where one falls past the overlap, so lines stay
-    whole; a longer line is cut. Each chunk after the first starts with the
-    last ``CHUNK_OVERLAP`` characters of the previous one (from a line start
-    when there is one). Whitespace-only chunks are left out.
+    A chunk ends after a blank line once it has ``CHUNK_MIN_CHARS``, or at the
+    last line end before ``CHUNK_CHARS`` (a longer line is cut). Lines stay
+    whole otherwise; whitespace-only chunks are left out.
     """
     chunks: list[str] = []
-    start = 0
-    while start < len(text) and len(chunks) < MAX_CHUNKS:
-        end = min(start + CHUNK_CHARS, len(text))
-        if end < len(text):
-            newline = text.rfind("\n", start + CHUNK_OVERLAP + 1, end)
-            if newline != -1:
-                end = newline + 1
-        if text[start:end].strip():
-            chunks.append(text[start:end])
-        if end == len(text):
-            break
-        # end > start + CHUNK_OVERLAP, so the next start moves forward.
-        overlap_start = end - CHUNK_OVERLAP
-        newline = text.find("\n", overlap_start, end - 1)
-        start = newline + 1 if newline != -1 else overlap_start
-    return chunks
+    current: list[str] = []
+    size = 0
+
+    def flush() -> None:
+        nonlocal size
+        chunk = "".join(current)
+        if chunk.strip():
+            chunks.append(chunk)
+        current.clear()
+        size = 0
+
+    for line in text.splitlines(keepends=True):
+        while len(line) > CHUNK_CHARS - size:
+            if size:
+                flush()
+                continue
+            current.append(line[:CHUNK_CHARS])
+            line = line[CHUNK_CHARS:]
+            size = CHUNK_CHARS
+            flush()
+        current.append(line)
+        size += len(line)
+        if size >= CHUNK_MIN_CHARS and not line.strip():
+            flush()
+        if len(chunks) >= MAX_CHUNKS:
+            return chunks[:MAX_CHUNKS]
+    flush()
+    return chunks[:MAX_CHUNKS]
+
+
+def _chunk_hash(chunk: str) -> str:
+    return hashlib.blake2b(chunk.encode(), digest_size=16).hexdigest()
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -211,21 +232,27 @@ def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -
     if not latest:
         return 0
 
-    # Remove old rows for these paths (hash changed).
     paths = list(latest)
+    chunks = [
+        (path, content_hash, chunk, _chunk_hash(chunk))
+        for path, (text, content_hash) in latest.items()
+        for chunk in chunk_text(text)
+    ]
+    # Chunks an edit left unchanged keep their vectors.
+    known = _vectors_by_chunk_hash(table, paths)
+    new_texts = {
+        chunk_hash: chunk for _p, _h, chunk, chunk_hash in chunks if chunk_hash not in known
+    }
+    known.update(zip(new_texts, embed_texts(list(new_texts.values())), strict=True))
+    logger.debug("index_files: %d chunk(s), %d embedded", len(chunks), len(new_texts))
+
+    # Remove old rows for these paths (hash changed).
     try:
         table.delete(_where_any([_where_equals("path", path) for path in paths]))
     except Exception as e:
         logger.debug("index_files: delete failed (ok if new): %s", e)
-
-    chunks = [
-        (path, content_hash, chunk)
-        for path, (text, content_hash) in latest.items()
-        for chunk in chunk_text(text)
-    ]
     if not chunks:
         return 0
-    vectors = embed_texts([chunk for _path, _hash, chunk in chunks])
     now = int(time.time())
     table.add(
         [
@@ -233,15 +260,32 @@ def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -
                 "path": path,
                 "content_hash": content_hash,
                 "text_preview": chunk[:500].replace("\n", " "),
-                "vector": vector,
+                "vector": known[chunk_hash],
                 "indexed_at": now,
+                "chunk_hash": chunk_hash,
             }
-            for (path, content_hash, chunk), vector in zip(chunks, vectors, strict=True)
+            for path, content_hash, chunk, chunk_hash in chunks
         ]
     )
-    written = len({path for path, _hash, _chunk in chunks})
+    written = len({path for path, _hash, _chunk, _chunk_hash in chunks})
     logger.debug("index_files: wrote %d file(s), %d chunk(s)", written, len(chunks))
     return written
+
+
+def _vectors_by_chunk_hash(table, paths: list[str]) -> dict[str, list[float]]:
+    """Stored vectors of ``paths``' current chunks, by chunk hash."""
+    try:
+        rows = (
+            table.search()
+            .where(_where_any([_where_equals("path", path) for path in paths]))
+            .select(["chunk_hash", "vector"])
+            .limit(len(paths) * 2 * MAX_CHUNKS)
+            .to_list()
+        )
+    except Exception as e:
+        logger.debug("index_files: no vectors to reuse: %s", e)
+        return {}
+    return {row["chunk_hash"]: list(row["vector"]) for row in rows if row.get("chunk_hash")}
 
 
 def compact(db_path: str | None = None) -> None:
