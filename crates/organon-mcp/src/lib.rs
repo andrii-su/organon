@@ -2781,7 +2781,7 @@ Prefer it to grep, find and cat for questions about code structure:
 - what depends on a file, what breaks if it changes: `get_impact`;
 - where a function, class or type is defined: `find_symbol` (returns the body);
 - read one function or a line range, not the whole file: `get_file_content` with symbol or start_line/end_line;
-- files about a topic when you do not know the exact words: `search_files`.
+- files about a topic when you do not know the exact words: `search_files` (returns the matching lines).
 Use grep for an exact string you already know. If your client lists these tools as deferred, \
 load them first (in Claude Code: ToolSearch with \"+organon\").";
 
