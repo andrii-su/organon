@@ -4,7 +4,7 @@ Changes that MCP clients and scripts can see: fields added, dropped or
 changed in tool answers, CLI output, config. Entries name the pull request;
 the first release (`vX.Y.Z` tag) after its merge contains it.
 
-## Vector search: files are embedded in chunks (PR pending)
+## Vector search: files are embedded in chunks (#313)
 
 - Vector and hybrid search now see a whole file, not its first ~512
   tokens: each file is embedded as chunks of up to 1,500 characters,
