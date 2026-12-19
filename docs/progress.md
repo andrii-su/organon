@@ -291,22 +291,13 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   don't embed lockfiles (`uv.lock` and `Cargo.lock` are 10% of the chunks),
   or a lower per-file cap.
 - Relative paths in MCP answers (saves ~1,000 chars per answer): change
-  the contract for every tool, or add an opt-in? Recommendation: return
-  paths relative to `root` (as `prepare_edit` already does), with `root`
-  in each answer.
-
-- Merge order that avoids rework: #284 (search fix) before #290 (benchmark,
-  then drop its two `xfail` lines); #288 before homelab #385 (image digest);
-  #291 and #292 together; #285 unblocks item 7.
-
-- After #284 merges, the agent benchmark (#290) reports XPASS on two
-  organon tasks and fails until their `xfail` lines are removed; whichever
-  of the two merges second, I will update it (or do it in a follow-up PR).
-
-- Run the rclone S3/WebDAV checks in CI (item 5)? It downloads the rclone
-  binary at run time, which Plumber may flag like `dtolnay/rust-toolchain`.
-  Recommendation: yes, pinned version plus a SHA-256 check, in a separate
-  weekly workflow, not on every PR.
+  the contract for every tool, or add an opt-in? Recommendation: an
+  opt-in `relative_paths` per session first (paths relative to `root`, as
+  `prepare_edit` already returns), the default later.
+- Drive and OneDrive adapters: not started. They need OAuth test
+  accounts to check against the real APIs (no local server like rclone
+  covers them). Can you provide test credentials, or should I build them
+  against recorded responses only?
 
 - `[search].default_mode` is `vector`. Agents mostly search for identifiers,
   where FTS is exact and fast (9 ms vs ~100 ms warm hybrid). Recommendation:
@@ -320,9 +311,6 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   characters with no hint. Recommendation: `#[serde(deny_unknown_fields)]`
   on the request structs, so the error lists the valid fields and the agent
   can retry. It changes behaviour for every tool, so I left it for you.
-- `prepare_edit` paths are relative to the session scope. Should all tools
-  return scope-relative paths (fewer tokens) behind an opt-in flag first?
-  Recommendation: yes, opt-in `relative_paths` per session, default later.
 
 ### Environment notes (this pod)
 
