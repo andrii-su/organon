@@ -189,7 +189,17 @@ fn main() -> Result<()> {
             scope,
             global,
             sse,
-        } => mcp_cmd::cmd_mcp_with_config(sse, path.as_deref(), scope.as_deref(), global, &config),
+            tools,
+        } => mcp_cmd::cmd_mcp_with_config(
+            mcp_cmd::McpOptions {
+                sse,
+                path: path.as_deref(),
+                scope: scope.as_deref(),
+                global,
+                tools: tools.as_deref(),
+            },
+            &config,
+        ),
         Cmd::Archive {
             dry_run,
             apply,

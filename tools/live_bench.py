@@ -1,21 +1,36 @@
-"""Live-agent benchmark: Claude Code headless on T1-T4, with and without organon.
+"""Live-agent benchmark: Claude Code headless on fixed tasks, with and without organon.
 
     uv run --no-project python tools/live_bench.py <out.jsonl> <arms> [repeats] [tasks]
     uv run --no-project python tools/live_bench.py summary <out.jsonl>
 
-Arms (comma-separated): ``grep`` (no MCP server), ``main`` and ``instr``
-(organon over MCP, grep still available; two binaries to compare, e.g. main
-and a branch), ``forced`` (organon with ``instr``'s binary; Bash, Grep and
-Glob disallowed, Read allowed). Every arm gets the same model, prompt and
-repository copy. Answers are scored on the files and functions they name.
+Arms (comma-separated, see ``ARMS``):
+
+- ``grep``: no MCP server.
+- ``main``, ``instr``: organon over MCP with every tool deferred (Claude
+  Code's default), grep available; two binaries to compare (e.g. main and a
+  branch).
+- ``forced``: ``instr``'s binary; Bash, Grep and Glob disallowed, Read allowed.
+- ``load``: ``--tools core`` with ``alwaysLoad`` (docs/adoption.md step 1).
+- ``adopt``: ``load`` plus the CLAUDE.md rule from docs/adoption.md (step 2),
+  appended to the CLAUDE.md of a second repository copy.
+
+Every arm gets the same model, prompt and repository contents. Answers are
+scored on the files and functions they name.
 
 Environment:
     LIVE_REPO      repository copy the agents work in. Delete bench/,
-                   docs/agent-use-cases.md and docs/progress.md from it:
-                   they contain the answers.
+                   tools/live_bench.py, tools/agent_bench.py,
+                   docs/agent-use-cases.md, docs/benchmarks/ and
+                   docs/progress.md from it: they contain the answers.
     LIVE_HOME      ORGANON_HOME with that copy indexed
-    LIVE_MAIN, LIVE_INSTR   organon binaries for the two organon arms
+    LIVE_MAIN, LIVE_INSTR   organon binaries for the deferred arms
+    LIVE_CORE      organon binary with ``--tools`` for ``load`` and ``adopt``
+                   (default: LIVE_INSTR)
     LIVE_MODEL     model (default claude-sonnet-5-5, as in the owner's runs)
+
+The ``adopt`` copy is ``LIVE_REPO`` + ``-adopt``: on first use it is made
+with ``git worktree add`` (``LIVE_REPO`` must be a git repository), gets the
+rule, and is indexed into ``LIVE_HOME`` (needs ``ORGANON_PYTHON_PROJECT``).
 
 Costs real money: about $0.04 per run (48 runs: $2.04 on 2026-12-19).
 """
@@ -26,16 +41,50 @@ import re
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO = Path(os.environ.get("LIVE_REPO", "/workspace/bench-live/organon"))
 HOME = os.environ.get("LIVE_HOME", "/workspace/bench-live/home")
 MODEL = os.environ.get("LIVE_MODEL", "claude-sonnet-5-5")
-BINARIES = {
-    "main": os.environ.get("LIVE_MAIN", "/workspace/bench-live/organon-main"),
-    "instr": os.environ.get("LIVE_INSTR", "/workspace/bench-live/organon-instr"),
+ADOPTION_DOC = Path(__file__).resolve().parent.parent / "docs" / "adoption.md"
+
+
+INSTR = "/workspace/bench-live/organon-instr"
+
+
+@dataclass(frozen=True)
+class Arm:
+    """How one benchmark arm runs Claude Code."""
+
+    binary_envs: tuple[str, ...] = ()
+    """Variables naming the organon binary, first set one wins; empty: no MCP server."""
+    default_binary: str = INSTR
+    tools: str | None = None
+    """``organon mcp --tools`` value, or ``None`` for every tool."""
+    always_load: bool = False
+    """Claude Code ``alwaysLoad``: tool schemas in context from turn one."""
+    no_grep: bool = False
+    """Disallow Bash, Grep and Glob."""
+    adoption_rule: bool = False
+    """Run in the copy whose CLAUDE.md has the docs/adoption.md rule."""
+
+    def binary(self) -> str:
+        """The organon binary for this arm."""
+        for name in self.binary_envs:
+            if name in os.environ:
+                return os.environ[name]
+        return self.default_binary
+
+
+ARMS = {
+    "grep": Arm(),
+    "main": Arm(("LIVE_MAIN",), "/workspace/bench-live/organon-main"),
+    "instr": Arm(("LIVE_INSTR",)),
+    "forced": Arm(("LIVE_INSTR",), no_grep=True),
+    "load": Arm(("LIVE_CORE", "LIVE_INSTR"), tools="core", always_load=True),
+    "adopt": Arm(("LIVE_CORE", "LIVE_INSTR"), tools="core", always_load=True, adoption_rule=True),
 }
-BINARIES["forced"] = BINARIES["instr"]
 
 TASKS = {
     "T1": (
@@ -59,27 +108,74 @@ TASKS = {
         "Where are sensitive patterns like *.pem defined (Python, Rust, shared fixture)?",
         [r"sensitive\.py", r"sensitive\.rs", r"sensitive_cases\.txt"],
     ),
+    # T5, T6: added 2026-12-22. T5 is transitive (tests import modules that
+    # import the file), which grep answers one level per search; T6 is a
+    # symbol lookup with its callers.
+    "T5": (
+        (
+            "Which test files exercise ai/common/sensitive.py, directly or through "
+            "modules that import it?"
+        ),
+        [
+            r"test_sensitive\.py",
+            r"test_indexer\.py",
+            r"test_freshness\.py",
+            r"test_embeddings\.py",
+            r"test_extractor\.py",
+            r"test_bridge_worker\.py",
+        ],
+    ),
+    "T6": (
+        "Where is fts_relevance defined, what does it compute, and where is it called?",
+        [r"graph\.rs", r"search\.rs", r"organon-mcp/src/lib\.rs|organon-mcp\S*\s.{0,40}\blib\.rs"],
+    ),
 }
 SUFFIX = " Answer briefly, naming the files (and functions) involved. Do not modify any files."
 
 
-def mcp_config(arm: str) -> str:
-    if arm == "grep":
+def adoption_rule() -> str:
+    """The CLAUDE.md rule between the adoption-snippet markers in docs/adoption.md."""
+    text = ADOPTION_DOC.read_text()
+    block = text.split("<!-- adoption-snippet:start -->")[1]
+    block = block.split("<!-- adoption-snippet:end -->")[0]
+    return block.strip().removeprefix("```markdown").removesuffix("```").strip()
+
+
+def adopt_repo(binary: str) -> Path:
+    """A worktree of ``REPO`` whose CLAUDE.md ends with the adoption rule,
+    indexed into ``HOME`` on first use."""
+    copy = REPO.with_name(REPO.name + "-adopt")
+    if not copy.exists():
+        from agent_bench import index_repo  # tools/ is on sys.path when run as a script
+
+        subprocess.run(
+            ["git", "-C", str(REPO), "worktree", "add", "--detach", str(copy)], check=True
+        )
+        claude_md = copy / "CLAUDE.md"
+        claude_md.write_text(claude_md.read_text() + "\n" + adoption_rule() + "\n")
+        os.environ["ORGANON_HOME"] = HOME
+        index_repo(binary, copy)
+    return copy
+
+
+def mcp_config(arm: Arm, repo: Path) -> str:
+    """The ``--mcp-config`` JSON for an arm."""
+    if not arm.binary_envs:
         return json.dumps({"mcpServers": {}})
-    return json.dumps(
-        {
-            "mcpServers": {
-                "organon": {
-                    "command": BINARIES[arm],
-                    "args": ["mcp", "--scope", "."],
-                    "env": {"ORGANON_HOME": HOME, "ORGANON_PYTHON_PROJECT": str(REPO)},
-                }
-            }
-        }
-    )
+    server: dict = {
+        "command": arm.binary(),
+        "args": ["mcp", "--scope", "."] + (["--tools", arm.tools] if arm.tools else []),
+        "env": {"ORGANON_HOME": HOME, "ORGANON_PYTHON_PROJECT": str(repo)},
+    }
+    if arm.always_load:
+        server["alwaysLoad"] = True
+    return json.dumps({"mcpServers": {"organon": server}})
 
 
-def run(arm: str, task: str) -> dict:
+def run(arm_name: str, task: str) -> dict:
+    """Run one task in one arm; returns the scored result row."""
+    arm = ARMS[arm_name]
+    repo = adopt_repo(arm.binary()) if arm.adoption_rule else REPO
     question, expect = TASKS[task]
     cmd = [
         "claude",
@@ -94,20 +190,20 @@ def run(arm: str, task: str) -> dict:
         "project",
         "--strict-mcp-config",
         "--mcp-config",
-        mcp_config(arm),
+        mcp_config(arm, repo),
         "--permission-mode",
         "bypassPermissions",
         "--no-session-persistence",
         "--max-budget-usd",
         "2",
     ]
-    if arm == "forced":
+    if arm.no_grep:
         cmd += ["--disallowedTools", "Bash", "Grep", "Glob"]
     started = time.monotonic()
     proc = subprocess.run(
         cmd,
         check=False,
-        cwd=REPO,
+        cwd=repo,
         capture_output=True,
         text=True,
         timeout=900,
@@ -130,7 +226,7 @@ def run(arm: str, task: str) -> dict:
     hits = [bool(re.search(p, answer)) for p in expect]
     usage = final.get("usage") or {}
     return {
-        "arm": arm,
+        "arm": arm_name,
         "task": task,
         "recall": sum(hits) / len(hits),
         "hits": hits,

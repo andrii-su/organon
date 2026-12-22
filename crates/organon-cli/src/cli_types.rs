@@ -191,6 +191,11 @@ pub(crate) enum Cmd {
         global: bool,
         #[arg(long)]
         sse: bool,
+        /// Serve only these tools: `core` (search_files, find_symbol,
+        /// get_file_content, get_impact, prepare_edit), `all` (default) or a
+        /// comma-separated list of tool names.
+        #[arg(long)]
+        tools: Option<String>,
     },
 
     /// List or move files in 'archived' lifecycle state
