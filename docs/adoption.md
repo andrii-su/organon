@@ -7,13 +7,24 @@ first, while Grep, Glob and Bash are always loaded. In our live runs
 runs, with and without the server's routing instructions
 ([benchmarks](benchmarks/README.md)).
 
-Three things change that. Use all three.
+Three things change that.
 
 ## 1. Load the core tools upfront
 
-Serve the five tools that beat grep (`--tools core`) and mark the server
-`alwaysLoad`, so Claude Code puts their schemas in context from the first
-turn instead of deferring them. Project `.mcp.json`:
+The server marks its five core tools (`search_files`, `find_symbol`,
+`get_file_content`, `get_impact`, `prepare_edit`) with
+`_meta["anthropic/alwaysLoad"]`, so Claude Code loads them from the first
+turn and defers only the other 13. The plain registration is enough:
+
+```bash
+claude mcp add organon -- organon mcp --scope .
+```
+
+(This needs an organon release with this change; older servers have every
+tool deferred. A server entry with `"alwaysLoad": false` defers them again.)
+
+For the smallest context, serve only the core tools and load the server
+upfront. Project `.mcp.json`:
 
 ```json
 {
@@ -27,20 +38,9 @@ turn instead of deferring them. Project `.mcp.json`:
 }
 ```
 
-Or from the command line:
-
-```bash
-claude mcp add organon --scope project -- organon mcp --scope . --tools core
-# then add "alwaysLoad": true to the organon entry in .mcp.json
-```
-
-`core` is `search_files`, `find_symbol`, `get_file_content`, `get_impact`
-and `prepare_edit`: about 19k characters of tool JSON, against 45k for all
-18 tools. `--tools` also takes `all` (the default) or a comma-separated list
-(`--tools core,get_history`). Tools left out are neither listed nor callable.
-
-Without `alwaysLoad`, keep the default `all`: deferred tools cost nothing
-until loaded, and the agent can find any of them with ToolSearch.
+`--tools core` is about 19k characters of tool JSON, against 45k for all 18
+tools; tools left out are neither listed nor callable. `--tools` also takes
+`all` (the default) or a comma-separated list (`--tools core,get_history`).
 
 ## 2. A rule in the project's CLAUDE.md
 
@@ -74,8 +74,8 @@ for its `adopt` arm, so the benchmark measures exactly this text.
 ## 3. Keep the index fresh
 
 An agent that gets one stale answer stops trusting the tool. Run the watcher
-for the workspace (`organon watch . --daemon`, or `organon daemon`), and
-`organon index` after large changes. Answers carry `index.status` and
+for the workspace (`organon watch . --daemon`; `organon daemon autostart
+install` restarts it after login), and `organon index` after large changes. Answers carry `index.status` and
 `warnings`; the rule above does not need to mention them, the tool
 descriptions do.
 
@@ -109,5 +109,6 @@ it; start with 1 and 2.
 ## Other clients
 
 Cursor, Claude Desktop and other MCP clients load tools upfront, so step 1
-is only `--tools core` if you want a smaller tool list; step 2 goes in the
-client's rules file (`.cursor/rules`, `AGENTS.md`).
+is only `--tools core` if you want a smaller tool list (they ignore
+`_meta`); step 2 goes in the client's rules file (`.cursor/rules`,
+`AGENTS.md`).

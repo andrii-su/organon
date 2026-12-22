@@ -4,12 +4,18 @@ Changes that MCP clients and scripts can see: fields added, dropped or
 changed in tool answers, CLI output, config. Entries name the pull request;
 the first release (`vX.Y.Z` tag) after its merge contains it.
 
-## `organon mcp --tools`: serve a smaller tool set (PR: feat/mcp-core-tools)
+## Core tools load upfront in Claude Code; `organon mcp --tools` (PR: feat/mcp-core-tools)
+
+`search_files`, `find_symbol`, `get_file_content`, `get_impact` and
+`prepare_edit` now carry `_meta: {"anthropic/alwaysLoad": true}` in
+`tools/list`. Claude Code loads these five upfront instead of deferring
+them behind ToolSearch (a server entry with `"alwaysLoad": false` still
+defers them); other clients ignore the key.
 
 New flag `--tools core|all|<name,name,...>` (default `all`, unchanged).
 `core` serves `search_files`, `find_symbol`, `get_file_content`,
 `get_impact` and `prepare_edit` (~19k characters of tool JSON instead of
-~45k), small enough for Claude Code's `alwaysLoad`; tools left out are
+~45k), for a server-level `"alwaysLoad": true`; tools left out are
 neither listed nor callable, and the server `instructions` name only the
 tools served. Descriptions of `search_files`, `find_symbol`,
 `get_file_content` and `get_impact` now say when they beat grep.

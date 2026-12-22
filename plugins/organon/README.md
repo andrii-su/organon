@@ -37,7 +37,10 @@ Claude Code defers MCP tools behind ToolSearch, and with grep already loaded
 an agent tends not to look further. The server's `instructions` (in the
 system prompt from the first turn) say which questions organon answers
 better than grep (`prepare_edit`, `get_impact`, `find_symbol`,
-`get_file_content` with `symbol`, `search_files`) and how to load the tools.
+`get_file_content` with `symbol`, `search_files`), and the server marks
+those five to load upfront (`anthropic/alwaysLoad`), so they are not
+deferred. To get agents to prefer them, add the CLAUDE.md rule in
+[docs/adoption.md](https://github.com/andrii-su/organon/blob/main/docs/adoption.md).
 
 The `query-files` skill handles endpoint, functionality, model-use, and
 file-history questions. It uses `query_files` for explained file candidates and

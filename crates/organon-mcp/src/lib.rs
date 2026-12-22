@@ -2447,6 +2447,8 @@ impl OrganonMcpServer {
 
     /// A server with only `tools` (names from [`resolve_tool_names`]), or
     /// every tool for `None`. Unlisted tools are neither listed nor callable.
+    /// [`CORE_TOOLS`] carry [`ALWAYS_LOAD_META`], so Claude Code loads them
+    /// upfront and defers the rest.
     pub fn with_tools(service: McpService, tools: Option<&[String]>) -> Self {
         let mut tool_router = Self::tool_router();
         if let Some(keep) = tools {
@@ -2457,6 +2459,14 @@ impl OrganonMcpServer {
                 .collect();
             for name in all.iter().filter(|name| !keep.contains(name)) {
                 tool_router.remove_route(name);
+            }
+        }
+        for name in CORE_TOOLS {
+            if let Some(route) = tool_router.map.get_mut(*name) {
+                let mut meta = route.attr.meta.take().unwrap_or_default();
+                meta.0
+                    .insert(ALWAYS_LOAD_META.to_string(), serde_json::Value::Bool(true));
+                route.attr.meta = Some(meta);
             }
         }
         let served: Vec<String> = tool_router
@@ -2833,9 +2843,14 @@ const INSTRUCTIONS_TAIL: &str =
     "Use grep for an exact string you already know. If your client lists \
 these tools as deferred, load them first (in Claude Code: ToolSearch with \"+organon\").";
 
-/// The tools of `organon mcp --tools core`: the ones that answer an agent's
-/// code questions in fewer calls than grep. Small enough to load upfront
-/// (Claude Code `alwaysLoad`), so the agent sees them without a ToolSearch.
+/// Tool `_meta` key that asks Claude Code to load the tool upfront instead of
+/// deferring it behind ToolSearch. A client config `"alwaysLoad": false` on
+/// the server still defers it.
+pub const ALWAYS_LOAD_META: &str = "anthropic/alwaysLoad";
+
+/// The tools of `organon mcp --tools core`, marked [`ALWAYS_LOAD_META`]: the ones that answer an agent's
+/// code questions in fewer calls than grep. Small enough to load upfront, so
+/// the agent sees them without a ToolSearch.
 pub const CORE_TOOLS: &[&str] = &[
     "search_files",
     "find_symbol",
@@ -4622,6 +4637,10 @@ mod tests {
         expected.sort();
         assert_eq!(served, expected);
         assert!(!server.tool_router.has_route("graph_stats"));
+        // Through the handler, not the field: the `tool_handler` default
+        // router would rebuild every tool and ignore the filter.
+        assert!(ServerHandler::get_tool(&server, "graph_stats").is_none());
+        assert!(ServerHandler::get_tool(&server, "find_symbol").is_some());
 
         let instructions = server.get_info().instructions.expect("instructions");
         for name in instructions.split('`').skip(1).step_by(2) {
@@ -4633,6 +4652,25 @@ mod tests {
         let instructions = server.get_info().instructions.expect("instructions");
         assert!(instructions.contains("`get_impact`"));
         assert!(!instructions.contains("`find_symbol`"), "{instructions}");
+    }
+
+    #[test]
+    fn only_core_tools_are_marked_always_load() {
+        let server = OrganonMcpServer::new(McpService::default());
+        for tool in server.tool_router.list_all() {
+            let marked = tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get(ALWAYS_LOAD_META))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            assert_eq!(
+                marked,
+                CORE_TOOLS.contains(&tool.name.as_ref()),
+                "{}",
+                tool.name
+            );
+        }
     }
 
     #[test]

@@ -13,19 +13,22 @@ Arms (comma-separated, see ``ARMS``):
 - ``load``: ``--tools core`` with ``alwaysLoad`` (docs/adoption.md step 1).
 - ``adopt``: ``load`` plus the CLAUDE.md rule from docs/adoption.md (step 2),
   appended to the CLAUDE.md of a second repository copy.
+- ``meta``: ``LIVE_META``'s binary with Claude Code's default config (no
+  ``--tools``, no ``alwaysLoad``): the core tools load upfront because the
+  server marks them ``anthropic/alwaysLoad``, the rest stay deferred.
 
 Every arm gets the same model, prompt and repository contents. Answers are
 scored on the files and functions they name.
 
 Environment:
-    LIVE_REPO      repository copy the agents work in. Delete bench/,
-                   tools/live_bench.py, tools/agent_bench.py,
-                   docs/agent-use-cases.md, docs/benchmarks/ and
-                   docs/progress.md from it: they contain the answers.
+    LIVE_REPO      git repository copy the agents work in, with the
+                   ``ANSWER_PATHS`` deleted and the deletion committed
+                   (checked before every run).
     LIVE_HOME      ORGANON_HOME with that copy indexed
     LIVE_MAIN, LIVE_INSTR   organon binaries for the deferred arms
     LIVE_CORE      organon binary with ``--tools`` for ``load`` and ``adopt``
                    (default: LIVE_INSTR)
+    LIVE_META      organon binary for ``meta`` (default: LIVE_CORE)
     LIVE_MODEL     model (default claude-sonnet-5-5, as in the owner's runs)
 
 The ``adopt`` copy is ``LIVE_REPO`` + ``-adopt``: on first use it is made
@@ -51,6 +54,15 @@ ADOPTION_DOC = Path(__file__).resolve().parent.parent / "docs" / "adoption.md"
 
 
 INSTR = "/workspace/bench-live/organon-instr"
+# Files in this repository that contain the tasks' answers.
+ANSWER_PATHS = (
+    "bench",
+    "tools/live_bench.py",
+    "tools/agent_bench.py",
+    "docs/agent-use-cases.md",
+    "docs/benchmarks",
+    "docs/progress.md",
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +96,16 @@ ARMS = {
     "forced": Arm(("LIVE_INSTR",), no_grep=True),
     "load": Arm(("LIVE_CORE", "LIVE_INSTR"), tools="core", always_load=True),
     "adopt": Arm(("LIVE_CORE", "LIVE_INSTR"), tools="core", always_load=True, adoption_rule=True),
+    "meta": Arm(("LIVE_META", "LIVE_CORE", "LIVE_INSTR")),
 }
+
+
+def check_no_answers(repo: Path) -> None:
+    """Fail if ``repo`` still has a file from ``ANSWER_PATHS``."""
+    left = [path for path in ANSWER_PATHS if (repo / path).exists()]
+    if left:
+        raise SystemExit(f"{repo} contains answers, delete and commit: {', '.join(left)}")
+
 
 TASKS = {
     "T1": (
@@ -154,7 +175,14 @@ def adopt_repo(binary: str) -> Path:
         claude_md = copy / "CLAUDE.md"
         claude_md.write_text(claude_md.read_text() + "\n" + adoption_rule() + "\n")
         os.environ["ORGANON_HOME"] = HOME
-        index_repo(binary, copy)
+        try:
+            index_repo(binary, copy)
+        except BaseException:
+            # Next run must not reuse an unindexed copy.
+            subprocess.run(
+                ["git", "-C", str(REPO), "worktree", "remove", "--force", str(copy)], check=False
+            )
+            raise
     return copy
 
 
@@ -176,6 +204,7 @@ def run(arm_name: str, task: str) -> dict:
     """Run one task in one arm; returns the scored result row."""
     arm = ARMS[arm_name]
     repo = adopt_repo(arm.binary()) if arm.adoption_rule else REPO
+    check_no_answers(repo)
     question, expect = TASKS[task]
     cmd = [
         "claude",

@@ -3,7 +3,9 @@
 import json
 import re
 
-from tools.live_bench import ARMS, REPO, TASKS, adoption_rule, mcp_config
+import pytest
+
+from tools.live_bench import ARMS, REPO, TASKS, adoption_rule, check_no_answers, mcp_config
 
 CORE_TOOLS = {"search_files", "find_symbol", "get_file_content", "get_impact", "prepare_edit"}
 
@@ -29,6 +31,18 @@ def test_mcp_config_per_arm() -> None:
         assert server["alwaysLoad"] is True
     assert ARMS["adopt"].adoption_rule and not ARMS["load"].adoption_rule
     assert ARMS["forced"].no_grep
+
+    meta = json.loads(mcp_config(ARMS["meta"], REPO))["mcpServers"]["organon"]
+    assert meta["args"] == ["mcp", "--scope", "."]
+    assert "alwaysLoad" not in meta
+
+
+def test_check_no_answers(tmp_path) -> None:
+    check_no_answers(tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "progress.md").write_text("answers")
+    with pytest.raises(SystemExit, match="docs/progress.md"):
+        check_no_answers(tmp_path)
 
 
 def test_task_patterns_compile() -> None:
