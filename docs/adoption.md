@@ -1,13 +1,13 @@
 # Getting agents to call organon
 
-Registering the MCP server is not enough. In Claude Code, MCP tools are
-deferred: the agent sees only their names and must load them with ToolSearch
-first, while Grep, Glob and Bash are always loaded. In our live runs
-(Sonnet, headless) agents with grep available called organon in 0 of 24
-runs, with and without the server's routing instructions
+Registering the MCP server used not to be enough. In Claude Code, MCP tools
+are deferred: the agent sees only their names and must load them with
+ToolSearch first, while Grep, Glob and Bash are always loaded. With every
+organon tool deferred, agents with grep available called organon in 0 of 36
+runs (2026-12-19), even with the server's routing instructions. With the
+core tools loaded upfront they called it in 9 of 12, and in 10 of 12 with
+the CLAUDE.md rule below, at about grep's cost
 ([benchmarks](benchmarks/README.md)).
-
-Three things change that.
 
 ## 1. Load the core tools upfront
 
