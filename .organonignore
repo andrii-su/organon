@@ -2,3 +2,6 @@
 # dogfooding. The benchmark tasks quote the queries and the expected
 # answers, so they would match themselves.
 bench/tasks/
+# Live benchmark: the task patterns and the recorded answers.
+tools/live_bench.py
+docs/benchmarks/
