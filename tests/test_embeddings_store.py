@@ -212,6 +212,29 @@ def test_index_file_never_stores_sensitive_files(monkeypatch):
     assert table.added == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["uv.lock", "Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock"],
+)
+def test_lockfiles_are_never_embedded(monkeypatch, name):
+    table = FakeTable()
+    monkeypatch.setattr(store, "_get_table", lambda _db_path: table)
+    monkeypatch.setattr(
+        store, "embed_texts", lambda _texts: pytest.fail("lockfile must not be embedded")
+    )
+
+    assert not store.is_embeddable(f"/repo/sub/{name}")
+    store.index_file(f"/repo/sub/{name}", "name = 'x'\nversion = '1'", "h", db_path="unused")
+
+    assert table.added == []
+
+
+def test_files_named_like_lockfiles_are_embeddable():
+    assert store.is_embeddable("/repo/uv.lock.md")
+    assert store.is_embeddable("/repo/docs/Cargo.toml")
+    assert not store.is_embeddable("/repo/.env")
+
+
 def test_scoped_search_finds_hits_outside_the_global_nearest(monkeypatch, tmp_path):
     """A small scope inside a large index: the nearest rows overall are all
     outside the scope, yet the scope's own rows must still be returned."""

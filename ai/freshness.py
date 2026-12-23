@@ -66,6 +66,8 @@ from ai.embeddings.store import (
     delete_path_from_store,
     get_all_entries,
     index_file,
+    is_embeddable,
+    is_lockfile,
     search,
 )
 from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS, extract_text
@@ -170,7 +172,7 @@ class Refresher:
             vector_hash = vectors.get(path)
             if vector_hash == graph_hash or no_text.get(path) == graph_hash:
                 continue
-            if vector_hash is None and (is_sensitive(path) or is_ignored(path)):
+            if vector_hash is None and (not is_embeddable(path) or is_ignored(path)):
                 continue
             work.append((path, vector_hash))
         work.extend((path, h) for path, h in vectors.items() if path not in active)
@@ -229,6 +231,13 @@ class Refresher:
         from ai.indexer import delete_fts, update_fts
 
         had_row = vector_hash is not None
+        if state == "changed" and is_lockfile(path) and not is_sensitive(path):
+            # Vectors from before lockfiles were excluded; its full-text row stays.
+            delete_path_from_store(path, db_path=self.vectors_db)
+            self._vector_hashes().pop(path, None)
+            if had_row:
+                self.stats.removed += 1
+            return had_row
         if state == "changed" and not (is_sensitive(path) or is_ignored(path)):
             current = file_hash(path)
             text = extract_text(path, max_chars=FTS_MAX_CHARS) if current else None

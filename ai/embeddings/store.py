@@ -17,6 +17,31 @@ from ai.common.sensitive import is_sensitive
 logger = logging.getLogger(__name__)
 
 # One row per chunk of a file (several rows share a path).
+# Lockfiles are long, generated and mostly hashes: about 10% of this repo's
+# chunks, and never what a semantic query is after. They stay in full-text
+# search (an exact package name or version still finds them).
+LOCKFILE_NAMES = frozenset(
+    {
+        "uv.lock",
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "poetry.lock",
+    }
+)
+
+
+def is_lockfile(path: str | Path) -> bool:
+    """True for a dependency lockfile (``LOCKFILE_NAMES``), by file name."""
+    return Path(path).name in LOCKFILE_NAMES
+
+
+def is_embeddable(path: str | Path) -> bool:
+    """Whether ``path`` may get vectors: not sensitive and not a lockfile."""
+    return not is_sensitive(path) and not is_lockfile(path)
+
+
 TABLE_NAME = "chunks"
 # Older versions kept one vector per file, of its first ~512 tokens only, in
 # this table. It is dropped when the chunk table is created, so every file is
@@ -212,13 +237,14 @@ def index_files(items: list[tuple[str, str, str]], db_path: str | None = None) -
     One embedding call and one table write for the whole batch: every LanceDB
     write adds a data fragment, and many small fragments slow down search.
     Items whose path already has this hash are skipped. Sensitive files are
-    never stored, whatever the caller passes. For a path given twice, the last
+    never stored, and neither are lockfiles (`is_embeddable`), whatever the
+    caller passes. For a path given twice, the last
     item wins.
     """
     latest: dict[str, tuple[str, str]] = {}
     for path, text, content_hash in items:
-        if is_sensitive(path):
-            logger.debug("index_files: sensitive, not stored: %s", path)
+        if not is_embeddable(path):
+            logger.debug("index_files: sensitive or lockfile, not stored: %s", path)
             continue
         latest[path] = (text, content_hash)
     if not latest:

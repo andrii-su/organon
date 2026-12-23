@@ -16,6 +16,11 @@ the first release (`vX.Y.Z` tag) after its merge contains it.
   (vectors are reused by chunk hash), so a query-time refresh of a large
   file stays cheap.
 - `search_similar` compares files by the mean of their chunk vectors.
+- Lockfiles (`uv.lock`, `Cargo.lock`, `package-lock.json`,
+  `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`) are no longer embedded:
+  vector search and `search_similar` never return them, and vectors from an
+  earlier index are removed on the next `organon index`. They stay in
+  full-text search. `organon health` counts them as not embeddable.
 - Upgrade: the old one-vector-per-file table is dropped, and the next
   `organon index` embeds every file again. Until it has run, vector search
   sees only the files that query-time refresh has embedded (up to 50 per
