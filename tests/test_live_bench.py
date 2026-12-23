@@ -2,6 +2,7 @@
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,14 @@ def test_adoption_rule_is_the_markdown_snippet_and_names_core_tools() -> None:
     assert "```" not in rule
     named = set(re.findall(r"`([a-z_]+)`", rule)) - {"organon", "symbol", "start_line", "end_line"}
     assert named == CORE_TOOLS
+
+
+def test_plugin_hook_ships_the_same_rule() -> None:
+    """The Claude Code plugin's SessionStart hook prints the adoption rule."""
+    plugin = Path(__file__).resolve().parents[1] / "plugins" / "organon" / "hooks"
+    assert (plugin / "organon-rule.md").read_text().strip() == adoption_rule()
+    hooks = json.loads((plugin / "hooks.json").read_text())["hooks"]["SessionStart"]
+    assert "organon-rule.md" in hooks[0]["hooks"][0]["command"]
 
 
 def test_mcp_config_per_arm() -> None:

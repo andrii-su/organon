@@ -21,6 +21,10 @@ tools served. Descriptions of `search_files`, `find_symbol`,
 `get_file_content` and `get_impact` now say when they beat grep.
 See [docs/adoption.md](docs/adoption.md).
 
+Claude Code plugin 0.2.0: a SessionStart hook adds that page's
+code-navigation rule (~700 characters) to every new, cleared or compacted
+session.
+
 ## MCP server instructions: when to use organon instead of grep (#312)
 
 The `instructions` in the initialize answer were one generic sentence. They

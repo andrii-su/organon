@@ -68,8 +68,11 @@ already know:
 ```
 <!-- adoption-snippet:end -->
 
-`tools/live_bench.py` reads the block between the `adoption-snippet` markers
-for its `adopt` arm, so the benchmark measures exactly this text.
+The Claude Code plugin (`plugins/organon`) adds this rule for you: its
+SessionStart hook prints `plugins/organon/hooks/organon-rule.md`, which a
+test keeps identical to the block above. `tools/live_bench.py` reads the
+block between the `adoption-snippet` markers for its `adopt` arm, so the
+benchmark measures exactly this text.
 
 ## 3. Keep the index fresh
 

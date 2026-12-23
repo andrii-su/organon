@@ -39,8 +39,10 @@ system prompt from the first turn) say which questions organon answers
 better than grep (`prepare_edit`, `get_impact`, `find_symbol`,
 `get_file_content` with `symbol`, `search_files`), and the server marks
 those five to load upfront (`anthropic/alwaysLoad`), so they are not
-deferred. To get agents to prefer them, add the CLAUDE.md rule in
-[docs/adoption.md](https://github.com/andrii-su/organon/blob/main/docs/adoption.md).
+deferred. A SessionStart hook (`hooks/hooks.json`) adds the code-navigation
+rule from [docs/adoption.md](https://github.com/andrii-su/organon/blob/main/docs/adoption.md)
+to each new session (about 700 characters), so agents prefer these tools
+for structural questions without a CLAUDE.md edit.
 
 The `query-files` skill handles endpoint, functionality, model-use, and
 file-history questions. It uses `query_files` for explained file candidates and

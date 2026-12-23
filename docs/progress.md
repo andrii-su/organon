@@ -278,10 +278,9 @@ that depends on an unmerged PR waits for it or joins it in one PR.
 
 ### Open questions (owner)
 
-- (2026-12-22, #316) Ship the adoption rule from docs/adoption.md with the
-  Claude Code plugin (a skill or a SessionStart hook)? It took organon use
-  from 9/12 to 10/12 runs and turns from 3.6 to 3.0. Recommendation: yes,
-  as a SessionStart hook, after #316 merges.
+- Answered 2026-12-23: ship the adoption rule with the plugin as a
+  SessionStart hook (done in #316, plugin 0.2.0); exclude lockfiles from
+  embedding in #313.
 - (2026-12-22) The Stop hook's pre-commit runs bare `uv` (Python 3.15,
   fails on onnxruntime) and cargo with the default target dir (recreates
   ~585 MB `target/` in the worktree on every stop, on a nearly full
