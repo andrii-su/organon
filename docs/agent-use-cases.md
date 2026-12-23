@@ -339,3 +339,13 @@ What it shows:
 Next, in order: smaller tool schemas (they are paid on every session that
 loads them), and live tasks where grep is weak (transitive dependents, tests
 for a file, history), which these four lookups do not cover.
+
+### Live run with the core tools loaded upfront (2026-12-22)
+
+Results, arms and caveats: [benchmarks/README.md](benchmarks/README.md).
+With `get_impact`, `find_symbol`, `search_files`, `get_file_content` and
+`prepare_edit` marked `anthropic/alwaysLoad`, agents with grep available
+called organon in 9 of 12 runs (10/12 with the CLAUDE.md rule in
+[adoption.md](adoption.md)), at about grep's cost; on the transitive task
+T5 organon found all six test files, grep four.
+

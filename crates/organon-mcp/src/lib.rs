@@ -546,8 +546,10 @@ pub struct McpService {
 #[derive(Clone)]
 pub struct OrganonMcpServer {
     service: Arc<McpService>,
-    #[allow(dead_code)] // used by #[tool_router] proc macro via tool_router()
+    /// The tools this session serves (all, or those `--tools` keeps).
     tool_router: ToolRouter<Self>,
+    /// Initialize instructions, naming only the tools this session serves.
+    instructions: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2438,10 +2440,44 @@ impl Default for McpService {
 
 #[tool_router]
 impl OrganonMcpServer {
+    /// A server with every tool.
     pub fn new(service: McpService) -> Self {
+        Self::with_tools(service, None)
+    }
+
+    /// A server with only `tools` (names from [`resolve_tool_names`]), or
+    /// every tool for `None`. Unlisted tools are neither listed nor callable.
+    /// [`CORE_TOOLS`] carry [`ALWAYS_LOAD_META`], so Claude Code loads them
+    /// upfront and defers the rest.
+    pub fn with_tools(service: McpService, tools: Option<&[String]>) -> Self {
+        let mut tool_router = Self::tool_router();
+        if let Some(keep) = tools {
+            let all: Vec<String> = tool_router
+                .list_all()
+                .into_iter()
+                .map(|tool| tool.name.to_string())
+                .collect();
+            for name in all.iter().filter(|name| !keep.contains(name)) {
+                tool_router.remove_route(name);
+            }
+        }
+        for name in CORE_TOOLS {
+            if let Some(route) = tool_router.map.get_mut(*name) {
+                let mut meta = route.attr.meta.take().unwrap_or_default();
+                meta.0
+                    .insert(ALWAYS_LOAD_META.to_string(), serde_json::Value::Bool(true));
+                route.attr.meta = Some(meta);
+            }
+        }
+        let served: Vec<String> = tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
         Self {
             service: Arc::new(service),
-            tool_router: Self::tool_router(),
+            instructions: server_instructions(&served),
+            tool_router,
         }
     }
 
@@ -2497,7 +2533,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Search files (mode fts for exact words and identifiers, vector or hybrid for meaning). Hits whose file contains query words carry their best matching lines with line numbers and 2 lines of context, like `grep -n -C2` (`paths_only` to skip, `context` to change). Pass explain=true for a short per-hit score breakdown (off by default). Without the Python layer, vector and hybrid modes fall back to full-text search (see `warnings`)."
+        description = "Find the files about a topic when you do not know the exact words (grep needs them): ranked hits by meaning (mode vector or hybrid) or by words (mode fts). Hits carry their best matching lines with line numbers and 2 lines of context, like `grep -n -C2` (`paths_only` to skip, `context` to change). explain=true adds a short score breakdown. Without the Python layer, vector and hybrid fall back to full-text search (see `warnings`)."
     )]
     async fn search_files(
         &self,
@@ -2623,7 +2659,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Read a file's text (PDFs are extracted), whole, as a line window (start_line/end_line, 1-based, inclusive) or one function/class/struct (`symbol`), up to max_chars (default 6000). If `truncated`, `hint` says how to get the rest. Sensitive files are withheld."
+        description = "Read one function/class/struct by name (`symbol`) or a line window (start_line/end_line, 1-based, inclusive) in one call, instead of the whole file; PDFs are extracted. Up to max_chars (default 6000); if `truncated`, `hint` says how to get the rest. Sensitive files are withheld."
     )]
     async fn get_file_content(
         &self,
@@ -2644,7 +2680,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Where is a function, class, struct, enum, trait or type defined? Returns each definition's file:line and its body (doc comments included, up to 120 lines or 6000 chars), best first, test code last. `name` is one exact identifier; `kind` and `path_prefix` narrow it. Rust, Python, JS/TS, Go and Kotlin; in other languages only keyword definitions (`class`, `interface`, `enum`)."
+        description = "Where is a function, class, struct, enum, trait or type defined? One call returns each definition's file:line and its body (doc comments included, up to 120 lines or 6000 chars), best first, test code last; grep returns every mention and needs a second read. `name` is one exact identifier; `kind` and `path_prefix` narrow it. Rust, Python, JS/TS, Go and Kotlin; elsewhere only keyword definitions (`class`, `interface`, `enum`)."
     )]
     async fn find_symbol(
         &self,
@@ -2692,7 +2728,7 @@ impl OrganonMcpServer {
     }
 
     #[tool(
-        description = "Reverse dependency analysis: show what files import/depend on a given file. Useful before rename, refactor, or delete. Check `warnings` and `index.status`: a stale index means dependents can be missing."
+        description = "Which files import or depend on this file, directly and transitively, with a risk level, in one call (grep finds one level per search). Use before a rename, refactor or delete. Check `warnings` and `index.status`: a stale index can miss dependents."
     )]
     async fn get_impact(
         &self,
@@ -2772,26 +2808,112 @@ impl OrganonMcpServer {
 /// Sent to the client at initialize; Claude Code puts it in the system prompt
 /// even while the tools themselves are deferred behind ToolSearch, so it is
 /// where an agent learns when to reach for organon instead of grep. It is in
-/// every session's context: keep it short. Tool names are in backticks (a test
+/// every session's context: keep it short. Built by [`server_instructions`]
+/// from the tools the session serves; tool names are in backticks (a test
 /// checks each one exists).
-const SERVER_INSTRUCTIONS: &str = "\
+const INSTRUCTIONS_HEAD: &str = "\
 organon indexes this workspace: files, imports, tests, symbols and git history. \
-Prefer it to grep, find and cat for questions about code structure:
-- before editing a file: `prepare_edit` (dependents, risk, likely tests, last commits) in one call;
-- what depends on a file, what breaks if it changes: `get_impact`;
-- where a function, class or type is defined: `find_symbol` (returns the body);
-- read one function or a line range, not the whole file: `get_file_content` with symbol or start_line/end_line;
-- files about a topic when you do not know the exact words: `search_files` (returns the matching lines).
-Use grep for an exact string you already know. If your client lists these tools as deferred, \
-load them first (in Claude Code: ToolSearch with \"+organon\").";
+Prefer it to grep, find and cat for questions about code structure:";
 
-#[tool_handler]
+/// One instruction line per routing hint: the tool it names, then the line.
+const INSTRUCTION_LINES: &[(&str, &str)] = &[
+    (
+        "prepare_edit",
+        "- before editing a file: `prepare_edit` (dependents, risk, likely tests, last commits) in one call;",
+    ),
+    (
+        "get_impact",
+        "- what depends on a file, what breaks if it changes: `get_impact` (transitive, one call);",
+    ),
+    (
+        "find_symbol",
+        "- where a function, class or type is defined: `find_symbol` (returns the body);",
+    ),
+    (
+        "get_file_content",
+        "- read one function or a line range, not the whole file: `get_file_content` with symbol or start_line/end_line;",
+    ),
+    (
+        "search_files",
+        "- files about a topic when you do not know the exact words: `search_files` (returns the matching lines).",
+    ),
+];
+
+const INSTRUCTIONS_TAIL: &str =
+    "Use grep for an exact string you already know. If your client lists \
+these tools as deferred, load them first (in Claude Code: ToolSearch with \"+organon\").";
+
+/// Tool `_meta` key that asks Claude Code to load the tool upfront instead of
+/// deferring it behind ToolSearch. A client config `"alwaysLoad": false` on
+/// the server still defers it.
+pub const ALWAYS_LOAD_META: &str = "anthropic/alwaysLoad";
+
+/// The tools of `organon mcp --tools core`, marked [`ALWAYS_LOAD_META`]: the ones that answer an agent's
+/// code questions in fewer calls than grep. Small enough to load upfront, so
+/// the agent sees them without a ToolSearch.
+pub const CORE_TOOLS: &[&str] = &[
+    "search_files",
+    "find_symbol",
+    "get_file_content",
+    "get_impact",
+    "prepare_edit",
+];
+
+/// Instructions naming only the tools in `tools` (see [`INSTRUCTIONS_HEAD`]).
+fn server_instructions(tools: &[String]) -> String {
+    let mut text = INSTRUCTIONS_HEAD.to_string();
+    for (tool, line) in INSTRUCTION_LINES {
+        if tools.iter().any(|t| t == tool) {
+            text.push('\n');
+            text.push_str(line);
+        }
+    }
+    text.push('\n');
+    text.push_str(INSTRUCTIONS_TAIL);
+    text
+}
+
+/// Resolve an `organon mcp --tools` value to tool names: `all`, `core`
+/// ([`CORE_TOOLS`]) or a comma-separated list of tool names (presets may be
+/// mixed in). Unknown names are an error that lists the valid ones.
+pub fn resolve_tool_names(spec: &str) -> Result<Vec<String>> {
+    let known: Vec<String> = OrganonMcpServer::tool_router()
+        .list_all()
+        .into_iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded: Vec<String> = match item {
+            "all" => known.clone(),
+            "core" => CORE_TOOLS.iter().map(|s| s.to_string()).collect(),
+            name if known.iter().any(|k| k == name) => vec![name.to_string()],
+            name => bail!(
+                "unknown MCP tool {name:?}; use all, core or a comma-separated list of: {}",
+                known.join(", ")
+            ),
+        };
+        for name in expanded {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() {
+        bail!("--tools needs at least one tool name, or all or core");
+    }
+    Ok(names)
+}
+
+// `router = self.tool_router`: the default rebuilds the full router on every
+// call, which would ignore `--tools`.
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for OrganonMcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         // The default names the rmcp crate and its version (`rmcp 3.x`).
         info.server_info = Implementation::new("organon", env!("CARGO_PKG_VERSION"));
-        info.instructions = Some(SERVER_INSTRUCTIONS.into());
+        info.instructions = Some(self.instructions.clone());
         info.capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
@@ -2833,18 +2955,33 @@ impl ServerHandler for OrganonMcpServer {
     }
 }
 
-pub async fn serve_stdio(service: McpService) -> Result<()> {
-    let server = OrganonMcpServer::new(service).serve(stdio()).await?;
+/// Serve MCP on stdin/stdout; `tools` limits the tool set (see
+/// [`OrganonMcpServer::with_tools`]).
+pub async fn serve_stdio(service: McpService, tools: Option<Vec<String>>) -> Result<()> {
+    let server = OrganonMcpServer::with_tools(service, tools.as_deref())
+        .serve(stdio())
+        .await?;
     server.waiting().await?;
     Ok(())
 }
 
-pub async fn serve_streamable_http(service: McpService, host: String, port: u16) -> Result<()> {
+/// Serve MCP over loopback HTTP; `tools` as in [`serve_stdio`].
+pub async fn serve_streamable_http(
+    service: McpService,
+    host: String,
+    port: u16,
+    tools: Option<Vec<String>>,
+) -> Result<()> {
     ensure_loopback_host(&host)?;
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let transport = StreamableHttpService::new(
-        move || Ok::<_, std::io::Error>(OrganonMcpServer::new(service.clone())),
+        move || {
+            Ok::<_, std::io::Error>(OrganonMcpServer::with_tools(
+                service.clone(),
+                tools.as_deref(),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
@@ -2869,13 +3006,13 @@ fn ensure_loopback_host(host: &str) -> Result<()> {
 }
 
 pub async fn serve_stdio_from_config(config: OrgConfig) -> Result<()> {
-    serve_stdio(McpService::from_config(config)).await
+    serve_stdio(McpService::from_config(config), None).await
 }
 
 pub async fn serve_streamable_http_from_config(config: OrgConfig) -> Result<()> {
     let host = config.server.host.clone();
     let port = config.server.port;
-    serve_streamable_http(McpService::from_config(config), host, port).await
+    serve_streamable_http(McpService::from_config(config), host, port, None).await
 }
 
 fn to_mcp_error(err: anyhow::Error) -> McpError {
@@ -4483,6 +4620,74 @@ mod tests {
             assert!(tools.iter().any(|tool| tool == name), "no tool {name}");
         }
         assert!(instructions.len() < 1_000, "{} chars", instructions.len());
+    }
+
+    #[test]
+    fn core_tool_set_serves_only_core_tools_and_names_only_them() {
+        let core = resolve_tool_names("core").unwrap();
+        let server = OrganonMcpServer::with_tools(McpService::default(), Some(&core));
+        let mut served: Vec<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        served.sort();
+        let mut expected: Vec<String> = CORE_TOOLS.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(served, expected);
+        assert!(!server.tool_router.has_route("graph_stats"));
+        // Through the handler, not the field: the `tool_handler` default
+        // router would rebuild every tool and ignore the filter.
+        assert!(ServerHandler::get_tool(&server, "graph_stats").is_none());
+        assert!(ServerHandler::get_tool(&server, "find_symbol").is_some());
+
+        let instructions = server.get_info().instructions.expect("instructions");
+        for name in instructions.split('`').skip(1).step_by(2) {
+            assert!(served.iter().any(|tool| tool == name), "no tool {name}");
+        }
+
+        let only_impact = vec!["get_impact".to_string()];
+        let server = OrganonMcpServer::with_tools(McpService::default(), Some(&only_impact));
+        let instructions = server.get_info().instructions.expect("instructions");
+        assert!(instructions.contains("`get_impact`"));
+        assert!(!instructions.contains("`find_symbol`"), "{instructions}");
+    }
+
+    #[test]
+    fn only_core_tools_are_marked_always_load() {
+        let server = OrganonMcpServer::new(McpService::default());
+        for tool in server.tool_router.list_all() {
+            let marked = tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get(ALWAYS_LOAD_META))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            assert_eq!(
+                marked,
+                CORE_TOOLS.contains(&tool.name.as_ref()),
+                "{}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_tool_names_expands_presets_dedups_and_rejects_unknown() {
+        let names = resolve_tool_names("core, get_history,find_symbol").unwrap();
+        assert_eq!(names.len(), CORE_TOOLS.len() + 1);
+        assert_eq!(names.last().map(String::as_str), Some("get_history"));
+
+        let all = resolve_tool_names("all").unwrap();
+        assert_eq!(all.len(), OrganonMcpServer::tool_router().list_all().len());
+
+        let err = resolve_tool_names("core,grep").unwrap_err().to_string();
+        assert!(
+            err.contains("\"grep\"") && err.contains("find_symbol"),
+            "{err}"
+        );
+        assert!(resolve_tool_names(" , ").is_err());
     }
 
     #[tokio::test]

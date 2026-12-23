@@ -30,6 +30,13 @@ Notes for agents working on this repo. Keep them short and current.
   the binary inside the repo (CI covers it).
 - Agent benchmark (organon vs grep on U1–U8, CI thresholds): `tools/agent_bench.py`,
   tasks in `bench/tasks/`, workflow `agent-bench.yml`.
+- Live agent benchmark (Claude Code headless, costs ~$0.04/run):
+  `tools/live_bench.py`, results in `docs/benchmarks/`. The repo copy must
+  have `ANSWER_PATHS` deleted and committed (checked). The pod's bench
+  setup lives in `/workspace/bench-live`.
+- The Stop hook's pre-commit runs a bare `uv`, which picks Python 3.15 and
+  fails on onnxruntime; that failure is environmental. Run ruff with
+  `UV_PYTHON=3.11` yourself and delete the `.venv` it leaves.
 - Agent cost and latency per MCP call: `tools/mcp_cost.py <binary> <scope>
   <calls.json>`. Baseline and use cases: `docs/agent-use-cases.md`. Progress
   log: `docs/progress.md`.

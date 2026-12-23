@@ -300,6 +300,11 @@ claude mcp add organon -- organon mcp --scope .
 
 Then in-session: *"use organon to find what depends on src/auth.rs before we change it"*.
 
+Claude Code defers MCP tools behind ToolSearch; organon marks its five core
+tools to load upfront, so agents see them next to grep.
+[docs/adoption.md](./docs/adoption.md) has the CLAUDE.md rule and the
+smallest config (`--tools core`) that get agents to use them.
+
 The `organon` binary must be on `PATH`. Other channels and their status are
 tracked in [docs/marketplaces.md](./docs/marketplaces.md).
 

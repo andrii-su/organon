@@ -1,7 +1,7 @@
 {
   "name": "organon",
   "displayName": "Organon",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local-first semantic filesystem layer for AI agents. Registers the Organon MCP server (stdio) for semantic search, entity graph, lifecycle, impact analysis, and task context packs.",
   "author": {
     "name": "Andrii Suruhov",

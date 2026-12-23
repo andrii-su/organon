@@ -4,6 +4,27 @@ Changes that MCP clients and scripts can see: fields added, dropped or
 changed in tool answers, CLI output, config. Entries name the pull request;
 the first release (`vX.Y.Z` tag) after its merge contains it.
 
+## Core tools load upfront in Claude Code; `organon mcp --tools` (#316)
+
+`search_files`, `find_symbol`, `get_file_content`, `get_impact` and
+`prepare_edit` now carry `_meta: {"anthropic/alwaysLoad": true}` in
+`tools/list`. Claude Code loads these five upfront instead of deferring
+them behind ToolSearch (a server entry with `"alwaysLoad": false` still
+defers them); other clients ignore the key.
+
+New flag `--tools core|all|<name,name,...>` (default `all`, unchanged).
+`core` serves `search_files`, `find_symbol`, `get_file_content`,
+`get_impact` and `prepare_edit` (~19k characters of tool JSON instead of
+~45k), for a server-level `"alwaysLoad": true`; tools left out are
+neither listed nor callable, and the server `instructions` name only the
+tools served. Descriptions of `search_files`, `find_symbol`,
+`get_file_content` and `get_impact` now say when they beat grep.
+See [docs/adoption.md](docs/adoption.md).
+
+Claude Code plugin 0.2.0: a SessionStart hook adds that page's
+code-navigation rule (~700 characters) to every new, cleared or compacted
+session.
+
 ## Vector search: files are embedded in chunks (#313)
 
 - Vector and hybrid search now see a whole file, not its first ~512

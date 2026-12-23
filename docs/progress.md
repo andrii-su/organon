@@ -2,7 +2,7 @@
 
 Running log for multi-session work. Read this and `git log` first when resuming.
 
-## Current status (read first; updated 2026-12-19)
+## Current status (read first; updated 2026-12-22)
 
 ### Rules (owner)
 
@@ -70,13 +70,30 @@ Claude Code headless, Sonnet 5.5, T1–T4 × 3 runs per arm, $2.04 in total:
   and 3.7 turns. Forced is still ~1.8× grep's cost. Most of that is cache
   writes of organon's tool schemas, which ToolSearch loads mid-session.
 
+### Night of 2026-12-22: agents actually call organon (PR feat/mcp-core-tools)
+
+Owner's plan: A–C (already merged), tool descriptions, in-repo benchmark
+(`tools/live_bench.py`, already merged in #314), adoption doc.
+
+- The cause of 0/36 was deferral. Claude Code honours a per-tool
+  `_meta["anthropic/alwaysLoad"]`; the five core tools now carry it, so a
+  plain `claude mcp add organon -- organon mcp` loads them upfront.
+- `organon mcp --tools core|all|<list>`. The `tool_handler` macro default
+  rebuilt the full router per call; it now uses `self.tool_router`.
+- Live run (docs/benchmarks/README.md, $2.21): organon called in 9/12 runs
+  out of the box, 10/12 with the CLAUDE.md rule, cost ≈ grep. T5
+  (transitive tests) organon 1.00 vs grep 0.67.
+- `explain` noise: already small since #294 (off by default); nothing
+  more done.
+
 ### Next (one PR at a time within the cap)
 
-- Smaller tool schemas: the 18 tools total 44.7k chars of JSON, 31k of it
-  `outputSchema`. Measure what Claude Code actually sends, then trim
-  descriptions and schemas.
-- Live tasks where grep is weak (transitive dependents, tests for a file,
-  history). T1–T4 are lookups that grep answers in 1–4 calls.
+- T3-style tracing: agents answer from `search_files` hits without reading
+  bodies. Maybe `search_files` hits should name the enclosing function.
+- Measure whether Claude Code sends `outputSchema` to the model (5 core
+  tools: 19k chars with, 5.9k without); trim if it does.
+- Plugin: ship the adoption rule (a skill or SessionStart hook) with the
+  Claude Code plugin? Owner question.
 - Relative paths in MCP answers (owner question).
 - Sources: Drive and OneDrive adapters (owner question: test accounts).
 
@@ -260,6 +277,20 @@ that depends on an unmerged PR waits for it or joins it in one PR.
   merged) PRs and of earlier merges stay until deleted by hand.
 
 ### Open questions (owner)
+
+- (2026-12-23) mfhub live bench (docs/benchmarks/README.md): mfhub is
+  private, organon public, so the task file (mfhub paths and function
+  names) and the agents' answers are kept out of the repo, in
+  `/workspace/organon-bench-mfhub-results/` on the pod. Publish them, or
+  keep them private? Recommendation: keep private.
+- Answered 2026-12-23: ship the adoption rule with the plugin as a
+  SessionStart hook (done in #316, plugin 0.2.0); exclude lockfiles from
+  embedding in #313.
+- (2026-12-22) The Stop hook's pre-commit runs bare `uv` (Python 3.15,
+  fails on onnxruntime) and cargo with the default target dir (recreates
+  ~585 MB `target/` in the worktree on every stop, on a nearly full
+  `/home/paseo`). Allow `UV_PYTHON` and `CARGO_TARGET_DIR` in
+  `~/.config/paseo/hook-env.sh`, or change the hook?
 
 - Chunked embeddings cost ~8× the indexing CPU (17.5 vs 2.1 min for this
   repo on the pod; CI numbers come with the PR). Recommendation: ship it.
