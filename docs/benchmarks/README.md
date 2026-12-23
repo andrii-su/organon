@@ -90,3 +90,84 @@ LIVE_REPO=... LIVE_HOME=... LIVE_INSTR=<old binary> LIVE_CORE=<new binary> \
   uv run --no-project python tools/live_bench.py out.jsonl grep,instr,meta,load,adopt 2
 uv run --no-project python tools/live_bench.py summary out.jsonl
 ```
+
+## 2026-12-23: mfhub
+
+The same harness on a different repository: mfhub, the owner's private
+Python service (a gateway over dbt MetricFlow), 197 tracked files, mostly
+Python (108 `.py`), with a Python client package beside the server.
+
+Setup: `claude -p` 2.1.348, Sonnet 5.5, `--setting-sources project`. The
+organon binary and Python layer come from a local merge of #316's head with
+#313 (chunked embeddings, lockfiles not embedded). The merge was not pushed.
+The copy is mfhub at 5b4dd86 (`git archive`, so only committed files) with
+an `.organonignore` for `node_modules/`, `build/`, `dist/`, `.venv/` and
+lockfiles. No mfhub file quotes the tasks, so no answer paths were deleted.
+
+Index: graph scan 2 s, `organon index` 160 s on the Paseo pod (2 shared
+CPUs). 172 files embedded as 1,286 chunks (23 skipped: no text or
+ignored, 1 sensitive). The vector store is 5.0 MB and `ORGANON_HOME` is
+8.2 MB in total. The `adopt` copy was indexed a second time.
+
+Tasks, mirroring T1–T6. The expected files were derived from the code
+before the runs (an import graph built with Python 3.14's `ast`, plus
+grep). The task file and the raw answers are not in this public
+repository because mfhub is private.
+
+| Task | Kind | Expected files |
+|---|---|---|
+| T1 | lookup: where API keys are hashed and checked | 2 |
+| T2 | lookup: non-test modules importing one core module | 4 |
+| T3 | trace: Python client call → REST route → service → MetricFlow backend | 4 |
+| T4 | config: one setting's definition, default, example config and use | 4 |
+| T5 | tests importing a UI module directly or through its importer (2 levels) | 3 |
+| T6 | symbol: one function's definition and its 3 callers | 4 |
+
+Arms: `grep` (no MCP server), `meta` (plain `organon mcp`, core tools
+`anthropic/alwaysLoad`), `adopt` (`--tools core` + `alwaysLoad` + the
+CLAUDE.md rule). 6 tasks × 2 runs per arm, 36 runs, $1.94, plus one $0.15
+smoke run. Rows without answer text:
+[live-2026-12-23-mfhub.jsonl](live-2026-12-23-mfhub.jsonl).
+
+| Arm | runs | recall | turns | input tokens | output tokens | cost $ | runs calling organon |
+|---|---|---|---|---|---|---|---|
+| grep | 12 | 1.00 | 2.8 | 85,462 | 789 | 0.054 | 0/12 |
+| meta | 12 | 1.00 | 3.2 | 85,242 | 770 | 0.051 | 10/12 |
+| adopt | 12 | 1.00 | 3.1 | 94,593 | 739 | 0.056 | 10/12 |
+
+Per task, recall / turns / cost:
+
+| Task | grep | meta | adopt |
+|---|---|---|---|
+| T1 | 1.00 / 2.0 / $0.050 | 1.00 / 2.5 / $0.052 | 1.00 / 2.0 / $0.048 |
+| T2 | 1.00 / 3.0 / $0.055 | 1.00 / 3.0 / $0.048 | 1.00 / 3.0 / $0.052 |
+| T3 | 1.00 / 3.5 / $0.062 | 1.00 / 4.0 / $0.069 | 1.00 / 5.0 / $0.075 |
+| T4 | 1.00 / 3.0 / $0.053 | 1.00 / 3.0 / $0.058 | 1.00 / 2.5 / $0.052 |
+| T5 | 1.00 / 2.5 / $0.054 | 1.00 / 4.0 / $0.062 | 1.00 / 3.0 / $0.060 |
+| T6 | 1.00 / 2.5 / $0.052 | 1.00 / 3.0 / $0.017 | 1.00 / 3.0 / $0.051 |
+
+What it shows:
+
+- **Adoption carries over.** Agents called organon in 10 of 12 runs in
+  both organon arms, on a repository organon was not tuned for. Every run
+  except T4 (a config lookup, where all arms used only grep) used
+  `find_symbol` or `get_impact`.
+- **No accuracy or cost gain here.** Every arm scored recall 1.00 on every
+  task, and organon cost the same as grep ($0.051–0.056 per run) with
+  about 0.3 more turns. mfhub is small (172 indexed files) and its tasks
+  are ones grep answers in 1–2 searches. The two-level T5 was in reach of
+  grep too. Full transitive questions were not usable as tasks: through
+  `mfhub.main` and `conftest`, almost every test reaches almost every
+  module.
+- **Organon cost more on the trace (T3):** 4–5 turns against 3.5. Agents
+  used `find_symbol` and then grep anyway.
+
+Caveats:
+
+- Two runs per cell.
+- The second repeat ran against a warm prompt cache: $0.086 per run in the
+  first repeat, $0.022 in the second, equally for all arms. The first T6
+  `meta` run's $0.017 is mostly that cache.
+- The second repeat ran one task at a time to stay inside the $3 budget,
+  so its order was T6, T5, T3, T2, T1, T4.
+- Scoring is by regex on file names.
