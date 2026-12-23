@@ -278,6 +278,11 @@ that depends on an unmerged PR waits for it or joins it in one PR.
 
 ### Open questions (owner)
 
+- (2026-12-23) mfhub live bench (docs/benchmarks/README.md): mfhub is
+  private, organon public, so the task file (mfhub paths and function
+  names) and the agents' answers are kept out of the repo, in
+  `/workspace/organon-bench-mfhub-results/` on the pod. Publish them, or
+  keep them private? Recommendation: keep private.
 - Answered 2026-12-23: ship the adoption rule with the plugin as a
   SessionStart hook (done in #316, plugin 0.2.0); exclude lockfiles from
   embedding in #313.
