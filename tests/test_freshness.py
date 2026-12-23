@@ -211,6 +211,28 @@ def test_sensitive_file_never_embedded(env):
     assert str(secret) not in _fts_paths(env)
 
 
+def test_lockfile_is_never_embedded_but_keeps_fts(env, monkeypatch):
+    lock = env["proj"] / "uv.lock"
+    lock.write_text("payment-sdk = 1.0")
+    _graph_upsert(env["graph"], str(lock), "stale-hash")
+
+    _search(env, "payment")
+
+    assert str(lock) not in _vector_rows(env)
+
+    # A vector from before lockfiles were excluded is dropped when the file
+    # changes; the full-text row stays.
+    monkeypatch.setattr(store, "is_embeddable", lambda _path: True)
+    old = _index(env, "uv.lock", "payment-sdk = 1.0")
+    monkeypatch.undo()
+    lock.write_text("payment-sdk = 2.0")
+
+    _search(env, "payment")
+
+    assert old not in _vector_rows(env)
+    assert old in _fts_paths(env)
+
+
 def test_unreadable_file_keeps_old_vector(env):
     a = _index(env, "a.py", "payment")
     old = _vector_rows(env)[a]

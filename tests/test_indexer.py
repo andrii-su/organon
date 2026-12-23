@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from ai.embeddings.store import EMBED_DIM, _get_table, get_all_entries
-from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS
+from ai.extractor.extract import FTS_MAX_CHARS
 from ai.indexer import (
     LEGACY_FTS_CHARS,
     _readable_file,
@@ -471,6 +471,51 @@ def test_run_once_prunes_stale_sensitive_and_scoped_vectors(tmp_db, tmp_path):
     assert fts_paths == {"/src/main.py", "/src/utils.py"}
 
 
+def test_prune_vectors_removes_active_lockfile_vectors(tmp_path):
+    entries = [
+        {"path": "/src/live.py", "content_hash": "live"},
+        {"path": "/src/uv.lock", "content_hash": "lock"},
+    ]
+    with patch("ai.indexer.delete_path_from_store", return_value=True) as delete:
+        removed = prune_vectors(
+            entries, {"/src/live.py", "/src/uv.lock"}, vectors_db_path=str(tmp_path / "v")
+        )
+
+    assert removed == 1
+    assert [call.args[0] for call in delete.call_args_list] == ["/src/uv.lock"]
+
+
+def test_run_once_keeps_lockfiles_in_fts_only(tmp_db, tmp_path):
+    conn = sqlite3.connect(str(tmp_db))
+    conn.execute(
+        "INSERT INTO entities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("7", "/src/Cargo.lock", "Cargo.lock", ".lock", 10, 0, 0, 0, "active", "hash_lock", None),
+    )
+    conn.commit()
+    conn.close()
+    vectors = tmp_path / "vectors"
+    # Embedded by an indexer from before lockfiles were excluded.
+    _seed_vectors(vectors, [("/src/Cargo.lock", "hash_lock")])
+
+    with (
+        patch("ai.indexer.extract_text", return_value="name = 'serde'"),
+        patch("ai.indexer.file_hash", side_effect=lambda p: None),
+        patch("ai.indexer.index_files") as index_files,
+        patch("ai.indexer.extract_relations", return_value=[]),
+        patch("ai.indexer.upsert_relations"),
+    ):
+        run_once(tmp_db, vectors_db_path=str(vectors))
+
+    embedded = {item[0] for call in index_files.call_args_list for item in call.args[0]}
+    assert "/src/Cargo.lock" not in embedded
+    assert "/src/main.py" in embedded
+    assert "/src/Cargo.lock" not in {e["path"] for e in get_all_entries(db_path=str(vectors))}
+    conn = sqlite3.connect(str(tmp_db))
+    fts_paths = {row[0] for row in conn.execute("SELECT path FROM entities_fts")}
+    conn.close()
+    assert "/src/Cargo.lock" in fts_paths
+
+
 def test_run_once_reconciles_renamed_vector_integration(tmp_db, tmp_path):
     conn = sqlite3.connect(str(tmp_db))
     conn.execute(
@@ -535,7 +580,8 @@ def test_run_once_backfills_fts_when_vectors_already_exist(tmp_db):
     assert stats["indexed"] == 0
 
 
-def test_run_once_indexes_long_text_for_search_but_embeds_the_head(tmp_db):
+def test_run_once_indexes_and_embeds_the_long_text(tmp_db):
+    """The store embeds the text in chunks, so the indexer passes all of it."""
     long_text = "head " + "filler " * 10_000 + "deep_identifier_at_the_end"
     with (
         patch("ai.indexer.extract_text", return_value=long_text) as mock_extract,
@@ -548,7 +594,7 @@ def test_run_once_indexes_long_text_for_search_but_embeds_the_head(tmp_db):
 
     assert mock_extract.call_args.kwargs == {"max_chars": FTS_MAX_CHARS}
     embedded = mock_index.call_args.args[0][0][1]
-    assert len(embedded) == MAX_CHARS
+    assert embedded == long_text
     conn = sqlite3.connect(str(tmp_db))
     found = conn.execute(
         "SELECT path FROM entities_fts WHERE entities_fts MATCH 'deep_identifier_at_the_end'"
@@ -915,13 +961,31 @@ def test_vector_coverage_treats_stale_hash_as_pending(tmp_db):
 def test_vector_coverage_does_not_read_sensitive_files(tmp_db):
     with (
         patch("ai.indexer.get_all_entries", return_value=[]),
-        patch("ai.indexer.is_sensitive", side_effect=lambda p: p == "/src/utils.py"),
+        patch("ai.indexer.is_embeddable", side_effect=lambda p: p != "/src/utils.py"),
         patch("ai.indexer.extract_text", return_value="x = 1") as mock_extract,
     ):
         cov = vector_coverage(tmp_db)
 
     assert cov == {"vectors": 0, "pending": 1, "not_embeddable": 1}
     assert "/src/utils.py" not in [c.args[0] for c in mock_extract.call_args_list]
+
+
+def test_vector_coverage_counts_lockfiles_as_not_embeddable(tmp_db):
+    conn = sqlite3.connect(str(tmp_db))
+    conn.execute(
+        "INSERT INTO entities VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("8", "/src/uv.lock", "uv.lock", ".lock", 10, 0, 0, 0, "active", "hash_lock", None),
+    )
+    conn.commit()
+    conn.close()
+    with (
+        patch("ai.indexer.get_all_entries", return_value=[]),
+        patch("ai.indexer.extract_text", return_value="x = 1") as mock_extract,
+    ):
+        cov = vector_coverage(tmp_db)
+
+    assert cov == {"vectors": 0, "pending": 2, "not_embeddable": 1}
+    assert "/src/uv.lock" not in [c.args[0] for c in mock_extract.call_args_list]
 
 
 def test_vector_coverage_scopes_to_path_prefix(tmp_db):

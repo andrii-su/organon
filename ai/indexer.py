@@ -29,6 +29,7 @@ from ai.embeddings.store import (
     delete_path_from_store,
     get_all_entries,
     index_files,
+    is_embeddable,
     update_path_in_store,
 )
 from ai.extractor.extract import FTS_MAX_CHARS, MAX_CHARS, extract_text
@@ -169,14 +170,15 @@ def prune_vectors(
     vectors_db_path: str | None = None,
     path_prefixes: list[str] | None = None,
 ) -> int:
-    """Remove vector rows for deleted/dead/sensitive files in the current scope."""
+    """Remove vector rows for deleted/dead files and for files that must not
+    have vectors (sensitive, lockfiles) in the current scope."""
     prefixes = _normalize_prefixes(path_prefixes)
     removed = 0
     for entry in entries:
         path = entry["path"]
         if prefixes and not _path_in_scope(path, prefixes):
             continue
-        if path in active_paths and not is_sensitive(path):
+        if path in active_paths and is_embeddable(path):
             continue
         if delete_path_from_store(path, db_path=vectors_db_path):
             removed += 1
@@ -301,8 +303,8 @@ def run_once(
     if no_text_cache is not None:
         no_text_cache.intersection_update((e["path"], e["content_hash"]) for e in entities)
     logger.info("indexing %d entities from graph", len(entities))
-    # Track (path, content_hash) pairs, not bare hashes: index_file stores one
-    # row per path, so identical content at two paths must each be embedded.
+    # Track (path, content_hash) pairs, not bare hashes: index_file stores the
+    # chunks of each path, so identical content at two paths must each be embedded.
     # Keying on hash alone would skip the second path and break scoped search.
     indexed_pairs = {(e["path"], e["content_hash"]) for e in vector_entries}
     fts_paths = get_fts_paths(db_path, prefixes)
@@ -334,6 +336,9 @@ def run_once(
             logger.info("skipped (sensitive): %s — %s", path, reason)
             stats["sensitive_skipped"] += 1
             continue
+
+        if not is_embeddable(path):
+            needs_vector = False  # lockfile: full-text only
 
         if needs_vector:
             # Key the vector by the bytes actually embedded: the graph hash can
@@ -380,7 +385,7 @@ def run_once(
             continue
 
         if needs_vector:
-            pending.append((path, text[:MAX_CHARS], content_hash))
+            pending.append((path, text, content_hash))
             if len(pending) >= VECTOR_BATCH:
                 _flush_vectors(pending, vectors_db_path, indexed_pairs, stats)
         else:
@@ -436,9 +441,7 @@ def _backfill_relations(
     except Exception as e:
         logger.debug("relations version check failed: %s", e)
         return
-    pending = [
-        scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)
-    ]
+    pending = [scope for scope in scopes if not any(_scope_covers(old, scope) for old in finished)]
     if not pending:
         return
     count = 0
@@ -469,7 +472,8 @@ def vector_coverage(db_path: Path, path_prefixes: list[str] | None = None) -> di
 
     ``vectors``: vector rows in scope. ``pending``: entities with text whose
     current content has no vector yet. ``not_embeddable``: entities without a
-    vector that the indexer never embeds (ignored, sensitive, empty or binary).
+    vector that the indexer never embeds (ignored, sensitive, lockfile, empty
+    or binary).
     Only entities without an up-to-date vector are read.
     """
     prefixes = _normalize_prefixes(path_prefixes)
@@ -481,7 +485,7 @@ def vector_coverage(db_path: Path, path_prefixes: list[str] | None = None) -> di
         path = entity["path"]
         if (path, entity["content_hash"]) in indexed_pairs:
             continue
-        if is_ignored(path) or is_sensitive(path):
+        if is_ignored(path) or not is_embeddable(path):
             not_embeddable += 1
             continue
         text = extract_text(path)

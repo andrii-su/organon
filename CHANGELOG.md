@@ -4,7 +4,7 @@ Changes that MCP clients and scripts can see: fields added, dropped or
 changed in tool answers, CLI output, config. Entries name the pull request;
 the first release (`vX.Y.Z` tag) after its merge contains it.
 
-## Core tools load upfront in Claude Code; `organon mcp --tools` (PR: feat/mcp-core-tools)
+## Core tools load upfront in Claude Code; `organon mcp --tools` (#316)
 
 `search_files`, `find_symbol`, `get_file_content`, `get_impact` and
 `prepare_edit` now carry `_meta: {"anthropic/alwaysLoad": true}` in
@@ -24,6 +24,29 @@ See [docs/adoption.md](docs/adoption.md).
 Claude Code plugin 0.2.0: a SessionStart hook adds that page's
 code-navigation rule (~700 characters) to every new, cleared or compacted
 session.
+
+## Vector search: files are embedded in chunks (#313)
+
+- Vector and hybrid search now see a whole file, not its first ~512
+  tokens: each file is embedded as chunks of up to 1,500 characters,
+  preferably cut at blank lines (up to 96 per file, roughly 100,000
+  characters), and a hit
+  scores as its best chunk. A topic deep inside a large file is now found.
+  Hits' `text_preview` (used by `build_context`) is the start of that chunk.
+- Re-indexing an edited file embeds only the chunks the edit changed
+  (vectors are reused by chunk hash), so a query-time refresh of a large
+  file stays cheap.
+- `search_similar` compares files by the mean of their chunk vectors.
+- Lockfiles (`uv.lock`, `Cargo.lock`, `package-lock.json`,
+  `pnpm-lock.yaml`, `yarn.lock`, `poetry.lock`) are no longer embedded:
+  vector search and `search_similar` never return them, and vectors from an
+  earlier index are removed on the next `organon index`. They stay in
+  full-text search. `organon health` counts them as not embeddable.
+- Upgrade: the old one-vector-per-file table is dropped, and the next
+  `organon index` embeds every file again. Until it has run, vector search
+  sees only the files that query-time refresh has embedded (up to 50 per
+  query), and the first searches are slower. Indexing embeds more text
+  (about 6× for this repository) and the vector store grows with it.
 
 ## MCP server instructions: when to use organon instead of grep (#312)
 

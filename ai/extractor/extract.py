@@ -48,7 +48,9 @@ CODE_EXTENSIONS = {
     ".makefile",
 }
 
-MAX_CHARS = 32_000  # ~8k tokens — enough for embeddings
+# Default extraction length (bridge `extract_text`, the "has text" check).
+# Embeddings take more of a file, in chunks: see ai/embeddings/store.py.
+MAX_CHARS = 32_000
 # Full-text search indexes up to this much of each file, so identifiers deep in
 # a large source file are still found. Same limit as history snapshots.
 FTS_MAX_CHARS = 256 * 1024
