@@ -29,6 +29,10 @@ Environment:
     LIVE_CORE      organon binary with ``--tools`` for ``load`` and ``adopt``
                    (default: LIVE_INSTR)
     LIVE_META      organon binary for ``meta`` (default: LIVE_CORE)
+    LIVE_TASKS     JSON file with tasks and answer paths for another
+                   repository (see ``load_tasks``); default: the T1-T6 below
+    LIVE_PYTHON_PROJECT  organon checkout for the MCP server's Python layer
+                   (default: LIVE_REPO, which is right for a copy of organon)
     LIVE_MODEL     model (default claude-sonnet-5-5, as in the owner's runs)
 
 The ``adopt`` copy is ``LIVE_REPO`` + ``-adopt``: on first use it is made
@@ -50,6 +54,9 @@ from pathlib import Path
 REPO = Path(os.environ.get("LIVE_REPO", "/workspace/bench-live/organon"))
 HOME = os.environ.get("LIVE_HOME", "/workspace/bench-live/home")
 MODEL = os.environ.get("LIVE_MODEL", "claude-sonnet-5-5")
+# organon's Python layer for the MCP server; default: the repository copy
+# itself (right when the agents work in a copy of organon).
+PYTHON_PROJECT = os.environ.get("LIVE_PYTHON_PROJECT")
 ADOPTION_DOC = Path(__file__).resolve().parent.parent / "docs" / "adoption.md"
 
 
@@ -151,6 +158,23 @@ TASKS = {
         [r"graph\.rs", r"search\.rs", r"organon-mcp/src/lib\.rs|organon-mcp\S*\s.{0,40}\blib\.rs"],
     ),
 }
+
+
+def load_tasks(path: Path) -> tuple[dict[str, tuple[str, list[str]]], tuple[str, ...]]:
+    """Tasks and answer paths from a JSON file (``LIVE_TASKS``), for another repository.
+
+    Format: ``{"answer_paths": [...], "tasks": {"T1": {"question": ...,
+    "expect": [regex, ...]}}}``. ``answer_paths`` are files in that
+    repository that quote the answers (often none).
+    """
+    data = json.loads(path.read_text())
+    tasks = {name: (t["question"], list(t["expect"])) for name, t in data["tasks"].items()}
+    return tasks, tuple(data.get("answer_paths", ()))
+
+
+if os.environ.get("LIVE_TASKS"):
+    TASKS, ANSWER_PATHS = load_tasks(Path(os.environ["LIVE_TASKS"]))
+
 SUFFIX = " Answer briefly, naming the files (and functions) involved. Do not modify any files."
 
 
@@ -173,7 +197,8 @@ def adopt_repo(binary: str) -> Path:
             ["git", "-C", str(REPO), "worktree", "add", "--detach", str(copy)], check=True
         )
         claude_md = copy / "CLAUDE.md"
-        claude_md.write_text(claude_md.read_text() + "\n" + adoption_rule() + "\n")
+        before = claude_md.read_text() + "\n" if claude_md.exists() else ""
+        claude_md.write_text(before + adoption_rule() + "\n")
         os.environ["ORGANON_HOME"] = HOME
         try:
             index_repo(binary, copy)
@@ -193,7 +218,7 @@ def mcp_config(arm: Arm, repo: Path) -> str:
     server: dict = {
         "command": arm.binary(),
         "args": ["mcp", "--scope", "."] + (["--tools", arm.tools] if arm.tools else []),
-        "env": {"ORGANON_HOME": HOME, "ORGANON_PYTHON_PROJECT": str(repo)},
+        "env": {"ORGANON_HOME": HOME, "ORGANON_PYTHON_PROJECT": PYTHON_PROJECT or str(repo)},
     }
     if arm.always_load:
         server["alwaysLoad"] = True

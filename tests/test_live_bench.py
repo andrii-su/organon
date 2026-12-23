@@ -6,7 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from tools.live_bench import ARMS, REPO, TASKS, adoption_rule, check_no_answers, mcp_config
+from tools.live_bench import (
+    ARMS,
+    REPO,
+    TASKS,
+    adoption_rule,
+    check_no_answers,
+    load_tasks,
+    mcp_config,
+)
 
 CORE_TOOLS = {"search_files", "find_symbol", "get_file_content", "get_impact", "prepare_edit"}
 
@@ -59,3 +67,13 @@ def test_task_patterns_compile() -> None:
         assert question
         for pattern in patterns:
             re.compile(pattern)
+
+
+def test_task_files_load() -> None:
+    for path in (Path(__file__).resolve().parents[1] / "docs" / "benchmarks").glob("*-tasks.json"):
+        tasks, answer_paths = load_tasks(path)
+        assert tasks and isinstance(answer_paths, tuple)
+        for question, patterns in tasks.values():
+            assert question and patterns
+            for pattern in patterns:
+                re.compile(pattern)
